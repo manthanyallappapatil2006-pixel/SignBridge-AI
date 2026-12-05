@@ -49,6 +49,12 @@ DEG_TO_RAD = math.pi / 180
 
 # Serial communication
 SERIAL_BAUD_RATE = 115200
+# ESP32 ADC configuration
+ADC_RESOLUTION_BITS = 12
+ADC_MAX_COUNT = (2 ** ADC_RESOLUTION_BITS) - 1
+
+# Finalize after checking actual ESP32 board and sensor wiring
+ADC_ATTENUATION = "not_configured"
 
 # Feature extraction
 FEATURES = [

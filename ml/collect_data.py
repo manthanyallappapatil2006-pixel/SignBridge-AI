@@ -1,4 +1,3 @@
-
 import argparse
 import json
 import math
@@ -12,6 +11,9 @@ from ml.config import (
     RAW_DATA_DIR,
     SERIAL_BAUD_RATE,
     PROTOCOL_VERSION,
+    ADC_RESOLUTION_BITS,
+    ADC_MAX_COUNT,
+    ADC_ATTENUATION,
 )
 
 
@@ -109,6 +111,9 @@ def collect_recording(args):
         "calibration": calibration,
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "duration_seconds": args.duration,
+        "adc_resolution_bits": ADC_RESOLUTION_BITS,
+        "adc_max_count": ADC_MAX_COUNT,
+        "adc_attenuation": ADC_ATTENUATION,
     }
 
     count = 0
