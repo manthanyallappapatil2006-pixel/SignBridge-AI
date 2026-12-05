@@ -1,0 +1,21 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Environment
+.env
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Personal sensor data
+data/raw/*
+data/processed/*
+
+# Model artifacts
+models/*.pkl
+models/*.joblib
+models/*.h5
+models/*.keras
