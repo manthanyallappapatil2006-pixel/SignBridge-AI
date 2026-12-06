@@ -5,7 +5,9 @@
 
 
 uint32_t sequenceNumber = 0;
-unsigned long lastSampleTime = 0;
+uint32_t lastSampleTime = 0;
+uint32_t lastInitAttempt = 0;
+bool sensorsReady = false;
 
 void setup() {
   Serial.begin(SERIAL_BAUD_RATE);
@@ -13,25 +15,48 @@ void setup() {
   delay(1000);
 
   Serial.println("{\"status\":\"SignBridge firmware started\"}");
+#ifdef SIGNBRIDGE_SIM_MODE
+  Serial.println("{\"status\":\"[SIMULATION MODE] synthetic sensor data\"}");
+#endif
 
-  if (!initializeSensors()) {
+  sensorsReady = initializeSensors();
+  lastSampleTime = millis();
+  lastInitAttempt = lastSampleTime;
+  if (!sensorsReady) {
     Serial.println("{\"status\":\"sensors_not_ready\"}");
   }
 }
 
 void loop() {
-  unsigned long currentTime = millis();
+  const uint32_t currentTime = millis();
 
-  if (currentTime - lastSampleTime >= SAMPLE_INTERVAL_MS) {
-    lastSampleTime = currentTime;
+  if (!sensorsReady) {
+    if (static_cast<uint32_t>(currentTime - lastInitAttempt) >= SENSOR_RETRY_INTERVAL_MS) {
+      lastInitAttempt = currentTime;
+      sensorsReady = initializeSensors();
+      if (!sensorsReady) {
+        Serial.println("{\"status\":\"sensors_not_ready\"}");
+      } else {
+        lastSampleTime = currentTime;
+      }
+    }
+    return;
+  }
+
+  if (static_cast<uint32_t>(currentTime - lastSampleTime) >= SAMPLE_INTERVAL_MS) {
+    lastSampleTime += SAMPLE_INTERVAL_MS;
+    if (static_cast<uint32_t>(currentTime - lastSampleTime) >= SAMPLE_INTERVAL_MS) {
+      lastSampleTime = currentTime;
+    }
 
     SensorPacket packet{};
 
     if (readSensorPacket(packet)) {
       packet.timestamp_ms = currentTime;
-      packet.sequence = sequenceNumber++;
+      packet.sequence = sequenceNumber;
 
       sendSensorPacket(packet);
+      sequenceNumber++;
     }
   }
 }
