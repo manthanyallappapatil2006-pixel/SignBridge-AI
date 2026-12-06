@@ -1,6 +1,6 @@
 # SignBridge ESP32 Firmware
 
-The firmware emits raw-first protocol v1.0 JSONL over USB serial at 115200 baud. It samples five flex ADC channels and the MPU6050 at 50 Hz. Flex counts remain 12-bit raw ADC values; the IMU is configured for +/-2g and +/-250 dps and is emitted as signed raw counts.
+The firmware emits raw-first protocol v1.0 JSONL over USB serial at 115200 baud. It samples five flex ADC channels and the MPU6050 at 50 Hz. Flex counts remain 12-bit raw ADC values; the IMU is configured for ±2 g and ±250 degrees/second and is emitted as signed raw counts.
 
 ## Proposed ESP32 wiring defaults
 
@@ -14,14 +14,35 @@ The firmware emits raw-first protocol v1.0 JSONL over USB serial at 115200 baud.
 | MPU6050 SDA | GPIO 21 |
 | MPU6050 SCL | GPIO 22 |
 
-The flex inputs use 12-bit resolution and global `ADC_11db` attenuation. GPIO assignments and the flex voltage-divider design still require confirmation against the assembled glove. `ADC_11db` is the configured attenuation; actual ADC voltage limits and linearity depend on the ESP32 variant and analog front end.
+All hardware configuration is centralized in `include/config.h`: pins, MPU6050 address, ADC resolution and attenuation, sensor ranges, sampling interval, serial baud rate, I2C clock and timeout, failure threshold and recovery interval. Final wiring and divider values still require confirmation against the assembled glove.
 
-The MPU6050 is expected at I2C address `0x68`. Startup verifies `WHO_AM_I`, wakes the device, sets both range registers to `0x00`, and verifies those settings. Failed initialization produces `sensors_not_ready` and retries every five seconds. Failed per-sample I2C reads are dropped without advancing the packet sequence.
+The flex inputs use 12-bit resolution and global `ADC_11db` attenuation. `ADC_11db` does not guarantee safe input voltage or linearity; the divider values and ESP32 ADC limits must be physically verified. Never apply more than 3.3 V to an ADC pin.
+
+The MPU6050 is expected at I2C address `0x68`. Startup verifies `WHO_AM_I`, wakes the device, sets both range registers to `0x00`, and verifies those settings. I2C transactions use a bounded 10 ms timeout so a disconnected device cannot block indefinitely.
+
+## Failure recovery
+
+Startup failure emits `{"status":"sensors_not_ready"}` and retries every five seconds. After five consecutive failed sample reads, the firmware marks sensors unavailable, emits `sensors_not_ready`, resets the I2C bus, and attempts controlled reinitialization. A successful read resets the failure counter. While unavailable, no stale, zero-filled or fabricated measurements are transmitted.
+
+Sequence increases only when a packet is emitted. A sequence gap identifies a missing emitted packet. Timestamp gaps and the effective sampling rate identify missed acquisitions. Timestamps use wrap-safe `uint32_t` arithmetic.
 
 ## Build and simulation
 
-From this directory, build for physical sensors with `pio run`. Build the compile-time synthetic sensor variant with `pio run -e esp32dev_sim`. The latter only verifies compilation; when uploaded, it emits a `[SIMULATION MODE]` status frame and synthetic values, and does not verify physical sensors.
+From this directory:
 
-The host JSONL simulator is `python ../simulator/sensor_stream.py --count 10`. It writes a simulation warning to stderr and protocol status/data frames to stdout. Validate its packet generator with `python -m unittest discover -s ../simulator -p "test_*.py"`.
+```powershell
+& ..\.venv\Scripts\pio.exe run -e esp32dev
+& ..\.venv\Scripts\pio.exe run -e esp32dev_sim
+```
 
-Compilation and host-side simulated stream checks are not physical firmware validation. Physical verification still requires the ESP32, MPU6050, flex sensors, wiring, and serial diagnostics.
+`esp32dev` is the genuine hardware build. `esp32dev_sim` is a compile-time synthetic variant that emits a `[SIMULATION MODE]` status frame and adds `"data_source":"simulated"` to every sensor packet. The hardware build does not include that field. Never flash the simulation build for the genuine demonstration.
+
+The host JSONL simulator is `python ../simulator/sensor_stream.py --count 10`. It writes a simulation warning to stderr, a startup status frame, and compact simulated sensor frames with `"data_source":"simulated"` to stdout. Validate it with:
+
+```powershell
+& ..\.venv\Scripts\python.exe -m unittest discover -s ../simulator -p "test_*.py"
+```
+
+Compilation and host-side simulated stream checks are not physical firmware validation. Physical verification requires the ESP32, MPU6050, flex sensors, wiring and serial diagnostics.
+
+See `HARDWARE_INTEGRATION.md` for wiring, upload, checks and troubleshooting, and `OFFLINE_DEPLOYMENT.md` for pinned versions, prepared binaries and offline build commands.

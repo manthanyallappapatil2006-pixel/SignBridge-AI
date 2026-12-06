@@ -26,6 +26,7 @@ def make_sensor_packet(timestamp_ms: int, sequence: int) -> dict[str, object]:
         "sequence": sequence,
         "flex_adc": flex_adc,
         "mpu6050_raw": mpu6050_raw,
+        "data_source": "simulated",
     }
 
 

@@ -19,6 +19,24 @@ const uint8_t MPU6050_GYRO_CONFIG = 0x1B;
 const uint8_t MPU6050_ACCEL_CONFIG = 0x1C;
 const uint8_t MPU6050_ACCEL_XOUT_H = 0x3B;
 
+void resetI2CBus() {
+  Wire.end();
+  pinMode(MPU6050_SDA_PIN, INPUT_PULLUP);
+  pinMode(MPU6050_SCL_PIN, INPUT_PULLUP);
+  delayMicroseconds(10);
+
+  pinMode(MPU6050_SCL_PIN, OUTPUT_OPEN_DRAIN);
+  for (uint8_t pulse = 0; pulse < 9; pulse++) {
+    digitalWrite(MPU6050_SCL_PIN, LOW);
+    delayMicroseconds(5);
+    digitalWrite(MPU6050_SCL_PIN, HIGH);
+    delayMicroseconds(5);
+  }
+  pinMode(MPU6050_SCL_PIN, INPUT_PULLUP);
+  pinMode(MPU6050_SDA_PIN, INPUT_PULLUP);
+  delay(1);
+}
+
 bool writeRegister(uint8_t reg, uint8_t value) {
   Wire.beginTransmission(MPU6050_ADDRESS);
   Wire.write(reg);
@@ -66,15 +84,17 @@ bool initializeSensors() {
   return true;
 #else
   analogReadResolution(ADC_RESOLUTION_BITS);
-  analogSetAttenuation(ADC_11db);
+  analogSetAttenuation(ADC_ATTENUATION);
   for (uint8_t pin : FLEX_SENSOR_PINS) {
     pinMode(pin, INPUT);
   }
 
+  resetI2CBus();
   if (!Wire.begin(MPU6050_SDA_PIN, MPU6050_SCL_PIN)) {
     return false;
   }
-  Wire.setClock(400000);
+  Wire.setClock(I2C_CLOCK_HZ);
+  Wire.setTimeOut(I2C_TIMEOUT_MS);
 
   uint8_t whoAmI = 0;
   if (!readRegister(MPU6050_WHO_AM_I, whoAmI) || whoAmI != MPU6050_ADDRESS) {

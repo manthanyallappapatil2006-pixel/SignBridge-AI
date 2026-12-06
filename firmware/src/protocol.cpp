@@ -24,5 +24,9 @@ void sendSensorPacket(const SensorPacket &packet) {
       Serial.print(",");
   }
 
-  Serial.println("]}");
+  Serial.print("]");
+#ifdef SIGNBRIDGE_SIM_MODE
+  Serial.print(",\"data_source\":\"simulated\"");
+#endif
+  Serial.println("}");
 }

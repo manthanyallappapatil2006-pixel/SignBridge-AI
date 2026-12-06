@@ -7,6 +7,7 @@
 uint32_t sequenceNumber = 0;
 uint32_t lastSampleTime = 0;
 uint32_t lastInitAttempt = 0;
+uint8_t consecutiveSensorFailures = 0;
 bool sensorsReady = false;
 
 void setup() {
@@ -31,9 +32,10 @@ void loop() {
   const uint32_t currentTime = millis();
 
   if (!sensorsReady) {
-    if (static_cast<uint32_t>(currentTime - lastInitAttempt) >= SENSOR_RETRY_INTERVAL_MS) {
+    if (static_cast<uint32_t>(currentTime - lastInitAttempt) >= SENSOR_RECOVERY_INTERVAL_MS) {
       lastInitAttempt = currentTime;
       sensorsReady = initializeSensors();
+      consecutiveSensorFailures = 0;
       if (!sensorsReady) {
         Serial.println("{\"status\":\"sensors_not_ready\"}");
       } else {
@@ -52,11 +54,26 @@ void loop() {
     SensorPacket packet{};
 
     if (readSensorPacket(packet)) {
+      consecutiveSensorFailures = 0;
       packet.timestamp_ms = currentTime;
       packet.sequence = sequenceNumber;
 
       sendSensorPacket(packet);
       sequenceNumber++;
+    } else {
+      if (consecutiveSensorFailures < SENSOR_FAILURE_THRESHOLD) {
+        consecutiveSensorFailures++;
+      }
+      if (consecutiveSensorFailures >= SENSOR_FAILURE_THRESHOLD) {
+        consecutiveSensorFailures = 0;
+        sensorsReady = false;
+        Serial.println("{\"status\":\"sensors_not_ready\"}");
+        lastInitAttempt = currentTime;
+        sensorsReady = initializeSensors();
+        if (sensorsReady) {
+          lastSampleTime = currentTime;
+        }
+      }
     }
   }
 }
