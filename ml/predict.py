@@ -524,7 +524,7 @@ def main(argv: list[str] | None = None) -> int:
         protocol_mode=args.protocol,
     )
 
-    if args.source == "sim" and cal is None and pred.protocol_mode in ("firmware_v1_raw", "raw_adc"):
+    if args.source == "sim" and cal is None and pred.protocol_mode in ("firmware_v1_raw", "raw_adc", "flex_only"):
         # Simulated raw-ADC stream needs matching synthetic calibration so raw ADC maps to [0..1]
         sim_cal = VirtualGloveSimulator(seed=42, protocol_mode=pred.protocol_mode)
         pred = SignBridgePredictor.from_registry(
@@ -534,8 +534,8 @@ def main(argv: list[str] | None = None) -> int:
                 input_scale_mode="raw_adc",
                 flex_open=(sim_cal.ADC_OPEN_BASE,) * 5,
                 flex_fist=(sim_cal.ADC_OPEN_BASE + sim_cal.ADC_SPAN,) * 5,
-                gyro_bias=(0.0, 0.0, 0.0),
-                accel_rest_norm=9.81,
+                gyro_bias=() if pred.protocol_mode == "flex_only" else (0.0, 0.0, 0.0),
+                accel_rest_norm=None if pred.protocol_mode == "flex_only" else 9.81,
                 participant_id="P_SIM01",
                 session_id="sim_S1",
                 created_utc="2026-12-05T00:00:00+00:00",

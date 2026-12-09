@@ -418,7 +418,8 @@ def test_raw_first_end_to_end_training_registry_mismatch_and_subprocess_contract
         seen_ids.add(ev["event_id"])
 
 
-def test_studio_raw_first_protocol_calibration_recording_and_health(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("protocol", ["firmware_v1_raw", "flex_only"])
+def test_studio_raw_first_protocol_calibration_recording_and_health(tmp_path: Path, monkeypatch, protocol) -> None:
     errors: list[str] = []
     monkeypatch.setattr(messagebox, "askokcancel", lambda *a: True)
     monkeypatch.setattr(messagebox, "showerror", lambda title, msg: errors.append(str(msg)))
@@ -447,7 +448,7 @@ def test_studio_raw_first_protocol_calibration_recording_and_health(tmp_path: Pa
         try:
             pump_tk(root)
             proto_cb = next(w for w in widgets(root) if isinstance(w, ttk.Combobox) and "firmware_v1_raw" in w["values"])
-            assert proto_cb.get() == "firmware_v1_raw"
+            assert proto_cb.get() == protocol
             next(w for w in widgets(root) if isinstance(w, ttk.Checkbutton)).invoke()
             button("Confirm Consent").invoke()
             button("Guided Calibration").invoke()
@@ -463,12 +464,13 @@ def test_studio_raw_first_protocol_calibration_recording_and_health(tmp_path: Pa
             assert len(raw_files) == 1
             first_pkt = json.loads(raw_files[0].read_text(encoding="utf-8").splitlines()[0])
             assert first_pkt["protocol_version"] == "1.0"
-            assert "flex_adc" in first_pkt and "mpu6050_raw" in first_pkt
+            assert len(first_pkt["flex_adc"]) == 5
+            assert ("mpu6050_raw" in first_pkt) == (protocol == "firmware_v1_raw")
             assert not errors
         finally:
             root.destroy()
 
     monkeypatch.setattr(tk.Tk, "mainloop", drive)
-    run_tkinter_dashboard(data_root=tmp_path, models_root=tmp_path / "models", adc_attenuation="ADC_11db")
+    run_tkinter_dashboard(data_root=tmp_path, models_root=tmp_path / "models", default_protocol=protocol, adc_attenuation="ADC_11db")
     calibration = next(tmp_path.rglob("P01_S1_train.json"))
     assert json.loads(calibration.read_text("utf-8"))["adc_attenuation"] == "ADC_11db"

@@ -14,7 +14,7 @@ MAX_FRAME = 2048
 def iter_serial_lines(port: str, *, baud: int = BAUD_RATE, timeout_s: float = 0.1,
                       duration_s: float | None = None, reconnect: bool = True,
                       reconnect_poll_s: float = 0.5, on_status: Callable[[str], None] | None = None,
-                      stop: Event | None = None) -> Iterator[str]:
+                      stop: Event | None = None, flush_event: Event | None = None) -> Iterator[str]:
     try:
         import serial
     except ImportError as exc:
@@ -35,6 +35,13 @@ def iter_serial_lines(port: str, *, baud: int = BAUD_RATE, timeout_s: float = 0.
             frame = bytearray()
             discarding = False
             while not stop.is_set() and time.monotonic() < deadline:
+                if flush_event is not None and flush_event.is_set():
+                    if hasattr(ser, "reset_input_buffer"):
+                        ser.reset_input_buffer()
+                    frame.clear()
+                    discarding = False
+                    flush_event.clear()
+                    continue
                 chunk = ser.read_until(b"\n", size=MAX_FRAME + 1)
                 if not chunk:
                     continue
@@ -71,6 +78,7 @@ class SerialFeed:
         self.port = port
         self.baud = baud
         self.stop = Event()
+        self._flush_req = Event()
         self.messages: Queue[tuple[str, str]] = Queue(maxsize=512)
         self.thread = Thread(target=self._read, name="SignBridge serial")
 
@@ -96,6 +104,7 @@ class SerialFeed:
     def _read(self):
         try:
             for line in iter_serial_lines(self.port, baud=self.baud, stop=self.stop,
+                                          flush_event=self._flush_req,
                                           on_status=lambda msg: self._publish("status", msg)):
                 self._publish("line", line)
         except Exception as exc:
@@ -114,13 +123,35 @@ class SerialFeed:
     def __exit__(self, *_):
         self.close()
 
-    def capture(self, duration_s: float) -> list[str]:
-        # Exclude readings queued while the last CLI trial was being saved.
-        for _ in range(self.messages.qsize()):
+    def flush_input(self, settle_s: float = 0.0) -> None:
+        """Wait for hand settling, reset OS UART RX buffer, and discard stale queued frames."""
+        if settle_s > 0:
+            time.sleep(settle_s)
+        self._flush_req.set()
+        wait_until = time.monotonic() + 0.18
+        while self._flush_req.is_set() and time.monotonic() < wait_until and self.thread.is_alive():
+            time.sleep(0.01)
+        last_error: str | None = None
+        while True:
             try:
-                self.messages.get_nowait()
+                kind, value = self.messages.get_nowait()
             except Empty:
                 break
+            if kind == "status" and not value.startswith("connected:") and not value.startswith("overrun:"):
+                last_error = value
+        if last_error is not None:
+            self._publish("status", last_error)
+
+    def capture(self, duration_s: float, *, settle_s: float = 0.0, flush_uart: bool = False) -> list[str]:
+        if flush_uart or settle_s > 0:
+            self.flush_input(settle_s=settle_s)
+        else:
+            # Exclude readings queued while the last CLI trial was being saved.
+            for _ in range(self.messages.qsize()):
+                try:
+                    self.messages.get_nowait()
+                except Empty:
+                    break
         lines = []
         end = time.monotonic() + duration_s
         while time.monotonic() < end:

@@ -14,7 +14,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any, Iterable, Literal
+from typing import Any, Callable, Iterable, Literal, Sequence
 
 import numpy as np
 
@@ -26,9 +26,18 @@ from ml.firmware_adapter import (
     parse_firmware_line,
     protocol_mode_to_scale,
 )
-from ml.preprocess import CalibrationError, CalibrationProfile, InputScaleMode, RollingSensorBuffer
+from ml.preprocess import (
+    CalibrationError,
+    CalibrationProfile,
+    InputScaleMode,
+    RollingSensorBuffer,
+    evaluate_flex_channel_metrics,
+    format_calibration_diagnostics,
+)
 from ml.protocol import (
     ALL_CHANNELS,
+    FLEX_CHANNELS,
+    input_channels,
     BAUD_RATE,
     DEFAULT_LABELS_PATH,
     ProvenanceError,
@@ -127,7 +136,7 @@ def _parse_lines_to_arrays(
         "ooo_seq_count": ooo_seq_count,
     }
     if not ts_list:
-        return np.empty((0,), dtype=np.int64), np.empty((0, 11), dtype=np.float64), raw_cache, accepted_raw_lines, stats
+        return np.empty((0,), dtype=np.int64), np.empty((0, len(input_channels(protocol_mode))), dtype=np.float64), raw_cache, accepted_raw_lines, stats
     return np.asarray(ts_list, dtype=np.int64), np.asarray(val_list, dtype=np.float64), raw_cache, accepted_raw_lines, stats
 
 
@@ -204,6 +213,9 @@ class CollectorEngine:
         protocol_mode: ProtocolMode | None = None,
         glove_id: str = "unverified",
         adc_attenuation: str = "unverified",
+        open_repeat_streams: Sequence[Iterable[str]] | None = None,
+        fist_repeat_streams: Sequence[Iterable[str]] | None = None,
+        on_report: Callable[[dict[str, dict[str, Any]]], None] | None = None,
     ) -> Path:
         pid = self._require_ready()
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session_id):
@@ -214,25 +226,53 @@ class CollectorEngine:
         self.invalidate_calibration()
         if input_scale_mode is not None and input_scale_mode != resolved_scale:
             raise CalibrationError("Calibration protocol and input scale disagree.")
-        pose_values = []
-        last_ts = None
-        for stream in (open_lines, fist_lines, rest_lines):
+        resolved_proto = protocol_mode or resolved_scale
+        genuine = self.mode == "genuine_isl_glove"
+        last_ts: int | None = None
+
+        def _parse_checked(stream: Iterable[str], *, check_order: bool = True) -> np.ndarray:
+            nonlocal last_ts
             ts, values, _, _, stats = _parse_lines_to_arrays(
-                stream, protocol_mode=protocol_mode or resolved_scale, genuine=self.mode == "genuine_isl_glove"
+                stream, protocol_mode=resolved_proto, genuine=genuine
             )
-            if protocol_mode == "firmware_v1_raw" and len(ts):
+            if check_order and protocol_mode in ("firmware_v1_raw", "flex_only") and len(ts):
                 if last_ts is not None and (ts[0] <= last_ts or stats["status_count"]):
                     raise CalibrationError("Device restarted between calibration poses.")
-                last_ts = ts[-1]
-            pose_values.append(values)
-        open_vals, fist_vals, rest_vals = pose_values
+                last_ts = int(ts[-1])
+            return values
+
+        open_rep_vals: list[np.ndarray] | None = None
+        fist_rep_vals: list[np.ndarray] | None = None
+        if open_repeat_streams is not None and fist_repeat_streams is not None:
+            if len(open_repeat_streams) == 0 or len(open_repeat_streams) != len(fist_repeat_streams):
+                raise CalibrationError("Repeated calibration requires matching non-empty open and fist captures.")
+            open_rep_vals = []
+            fist_rep_vals = []
+            # Parse interleaved chronological order: OPEN 1 -> FIST 1 -> OPEN 2 -> FIST 2
+            for o_stream, f_stream in zip(open_repeat_streams, fist_repeat_streams):
+                open_rep_vals.append(_parse_checked(o_stream))
+                fist_rep_vals.append(_parse_checked(f_stream))
+            open_vals = np.vstack(open_rep_vals)
+            fist_vals = np.vstack(fist_rep_vals)
+            if resolved_proto == "flex_only":
+                rest_vals = open_rep_vals[-1]
+            else:
+                rest_vals = _parse_checked(rest_lines)
+        else:
+            open_vals = _parse_checked(open_lines)
+            fist_vals = _parse_checked(fist_lines)
+            rest_vals = _parse_checked(rest_lines)
+
         prof = CalibrationProfile.from_recordings(
             open_samples=open_vals,
             fist_samples=fist_vals,
             rest_samples=rest_vals,
+            open_repeats=open_rep_vals,
+            fist_repeats=fist_rep_vals,
+            on_report=on_report,
             input_scale_mode=resolved_scale,
             data_source=self.mode,
-            protocol_mode=protocol_mode or resolved_scale,
+            protocol_mode=resolved_proto,
             glove_id=glove_id.strip() or "unverified",
             adc_attenuation=adc_attenuation,
             participant_id=pid,
@@ -248,6 +288,67 @@ class CollectorEngine:
         self.calibration = prof
         self.calibration_path = cal_path
         return cal_path
+
+    def evaluate_finger_sensitivity(
+        self,
+        open_lines: Iterable[str],
+        finger_streams: dict[str, Iterable[str]],
+        *,
+        input_scale_mode: InputScaleMode | None = None,
+        protocol_mode: ProtocolMode | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate per-finger SNR, span, and repeatability against an open-hand baseline."""
+        resolved_scale: InputScaleMode = (
+            protocol_mode_to_scale(protocol_mode) if protocol_mode is not None else input_scale_mode or "firmware_0_1"
+        )
+        resolved_protocol: ProtocolMode = protocol_mode or resolved_scale  # type: ignore[assignment]
+        _, open_vals, _, _, _ = _parse_lines_to_arrays(
+            open_lines, protocol_mode=resolved_protocol, genuine=self.mode == "genuine_isl_glove"
+        )
+        if len(open_vals) < 10:
+            raise CalibrationError(f"Open-hand baseline has too few valid samples ({len(open_vals)}).")
+        per_finger: dict[str, dict[str, Any]] = {}
+        unresponsive: list[str] = []
+        low_range: list[str] = []
+        warnings: list[str] = []
+        for idx, finger in enumerate(FLEX_CHANNELS):
+            stream = finger_streams.get(finger)
+            if stream is None:
+                raise CalibrationError(f"Missing sensitivity capture for {finger}.")
+            _, bent_vals, _, _, _ = _parse_lines_to_arrays(
+                stream, protocol_mode=resolved_protocol, genuine=self.mode == "genuine_isl_glove"
+            )
+            if len(bent_vals) < 10:
+                raise CalibrationError(f"{finger} capture has too few valid samples ({len(bent_vals)}).")
+            metrics = evaluate_flex_channel_metrics(
+                open_vals[:, idx],
+                bent_vals[:, idx],
+                input_scale_mode=resolved_scale,
+            )
+            per_finger[finger] = metrics
+            if metrics["status"] == "FAIL":
+                unresponsive.append(finger)
+                warnings.append(
+                    f"{finger} failed sensitivity check: {'; '.join(metrics['reasons'])} "
+                    f"(span={metrics['span']}, snr={metrics['snr']}, drift={metrics['repeatability_ratio']})."
+                )
+            elif metrics["status"] == "LOW_RANGE":
+                low_range.append(finger)
+                warnings.append(
+                    f"{finger} has low ADC span ({metrics['span']} counts) with usable SNR ({metrics['snr']}); "
+                    "adaptive median-filtered calibration will be applied."
+                )
+        overall = "FAIL" if unresponsive else ("WARN" if low_range else "PASS")
+        return {
+            "overall_status": overall,
+            "usable_for_adaptive_calibration": not unresponsive,
+            "protocol_mode": resolved_protocol,
+            "input_scale_mode": resolved_scale,
+            "unresponsive_fingers": unresponsive,
+            "low_range_fingers": low_range,
+            "per_finger": per_finger,
+            "warnings": warnings,
+        }
 
     def validate_gesture_for_mode(self, gesture: str) -> str:
         if self.mode == "simulated":
@@ -525,6 +626,8 @@ def run_tkinter_dashboard(
     data_root: Path = REPO_ROOT / "data",
     models_root: Path = REPO_ROOT / "models",
     default_port: str = "COM5",
+    default_protocol: ProtocolMode = "firmware_v1_raw",
+    default_mode: str = "simulated",
     adc_attenuation: str = "unverified",
 ) -> None:
     """Lightweight offline Tkinter Studio sharing CollectorEngine (zero web/DB dependencies)."""
@@ -548,7 +651,7 @@ def run_tkinter_dashboard(
     root.title("SignBridge AI — Member 03 ISL Data Collection & Live Test Studio")
     root.geometry("1040x780")
 
-    mode_var = tk.StringVar(value="simulated")
+    mode_var = tk.StringVar(value=default_mode)
     port_var = tk.StringVar(value=default_port)
     pid_var = tk.StringVar(value="P01")
     glove_var = tk.StringVar(value="G01")
@@ -595,8 +698,8 @@ def run_tkinter_dashboard(
     link_var = tk.StringVar(value="Simulation stopped")
     monitor_var = tk.StringVar(value="Stopped")
     calibration_var = tk.StringVar(value="Calibration pending")
-    protocol_var = tk.StringVar(value="firmware_v1_raw")
-    scale_var = tk.StringVar(value="raw_adc")
+    protocol_var = tk.StringVar(value=default_protocol)
+    scale_var = tk.StringVar(value=protocol_mode_to_scale(default_protocol))
     units_var = tk.StringVar(
         value="Units: Flex 12-bit ADC [0..4095] | IMU Raw int16 (±2g, ±250dps) -> SI (m/s^2, rad/s)"
     )
@@ -608,11 +711,16 @@ def run_tkinter_dashboard(
     top.pack(fill="x", padx=10, pady=5)
 
     def _protocol_units_text(proto: str) -> str:
+        if proto == "flex_only":
+            return "Five flex ADC channels (0..4095); IMU disabled"
         if proto == "firmware_v1_raw":
             return "Units: Flex 12-bit ADC [0..4095] | IMU Raw int16 (±2g, ±250dps) -> SI (m/s^2, rad/s)"
         if proto == "raw_adc":
             return "Units: Flex 12-bit ADC [0..4095] | IMU Converted SI (m/s^2, rad/s)"
         return "Units: Flex Normalized [0..1] | IMU Converted SI (m/s^2, rad/s)"
+
+    def imu_description():
+        return {"flex_only": "disabled", "firmware_v1_raw": "Raw->SI"}.get(protocol_var.get(), "Converted SI")
 
     def _reset_health_counters() -> None:
         state["pkt_count"] = 0
@@ -622,7 +730,7 @@ def run_tkinter_dashboard(
         state["last_seq"] = None
         state["last_ts"] = None
         state["hz_ts"].clear()
-        imu_tag = "Raw->SI" if protocol_var.get() == "firmware_v1_raw" else "Converted SI"
+        imu_tag = imu_description()
         health_var.set(f"Rate: -- Hz | Pkts: 0 | Err: 0 | MissSeq: 0 | Seq: -- | Ts: -- | IMU: {imu_tag}")
 
     def _set_config_lock(locked: bool) -> None:
@@ -730,7 +838,7 @@ def run_tkinter_dashboard(
     )
 
     # 11-channel readout panel
-    ch_frame = ttk.LabelFrame(root, text="3. Live / Latest 11-Channel Sensor Snapshot & Health", padding=8)
+    ch_frame = ttk.LabelFrame(root, text="3. Live Sensor Snapshot & Health", padding=8)
     ch_frame.pack(fill="x", padx=10, pady=5)
     ch_vars = {ch: tk.StringVar(value="--") for ch in ALL_CHANNELS}
     for idx, ch in enumerate(ALL_CHANNELS):
@@ -810,6 +918,8 @@ def run_tkinter_dashboard(
         proto = protocol_var.get()
         scale_var.set(protocol_mode_to_scale(proto))
         units_var.set(_protocol_units_text(proto))
+        for name, value in ch_vars.items():
+            value.set("--" if name in input_channels(proto) else "N/A")
         state["sim_iter"] = iter(())
         _reset_health_counters()
         invalidate()
@@ -958,7 +1068,7 @@ def run_tkinter_dashboard(
                         hz_str = f"{1000.0 / med:.1f}"
             seq_str = str(state["last_seq"]) if state["last_seq"] is not None else "--"
             ts_str = str(state["last_ts"]) if state["last_ts"] is not None else "--"
-            imu_tag = "Raw->SI" if proto == "firmware_v1_raw" else "Converted SI"
+            imu_tag = imu_description()
             health_var.set(
                 f"Rate: {hz_str} Hz | Pkts: {state['pkt_count']} | Err: {state['err_count']} "
                 f"| MissSeq: {state['missing_seq_count']} | Seq: {seq_str} | Ts: {ts_str} | IMU: {imu_tag}"
@@ -970,27 +1080,33 @@ def run_tkinter_dashboard(
         cap = state["capture"]
         if cap and cap["pose"]:
             pose = cap["pose"]
-            bend = {"open": 0.0, "fist": 1.0, "rest": 0.16}[pose]
+            if pose in FLEX_CHANNELS:
+                bends = [1.0 if ch == pose else 0.02 for ch in FLEX_CHANNELS]
+            else:
+                bend = {"open": 0.0, "fist": 1.0, "rest": 0.16}[pose]
+                bends = [bend] * 5
             ts_ms = max(state["last_sim_ts"] + 1, round(slot_tick * 1000) % 2**32)
             state["last_sim_ts"] = ts_ms
-            if proto == "firmware_v1_raw":
-                adc_val = int(round(sim.ADC_OPEN_BASE + bend * sim.ADC_SPAN))
+            if proto == "flex_only":
+                line = sim.format_packet_line(ts_ms, bends, protocol_mode=proto)
+            elif proto == "firmware_v1_raw":
+                adc_vals = [float(int(round(sim.ADC_OPEN_BASE + b * sim.ADC_SPAN))) for b in bends]
                 line = sim.format_packet_line(
                     ts_ms,
-                    [float(adc_val)] * 5 + [0.0, 0.0, 9.80665, 0.01, -0.01, 0.02],
+                    adc_vals + [0.0, 0.0, 9.80665, 0.01, -0.01, 0.02],
                     protocol_mode="firmware_v1_raw",
                 )
             elif proto == "raw_adc":
-                adc_val = float(round(sim.ADC_OPEN_BASE + bend * sim.ADC_SPAN))
+                adc_vals = [float(round(sim.ADC_OPEN_BASE + b * sim.ADC_SPAN)) for b in bends]
                 line = sim.format_packet_line(
                     ts_ms,
-                    [adc_val] * 5 + [0.0, 0.0, 9.81, 0.01, -0.01, 0.02],
+                    adc_vals + [0.0, 0.0, 9.81, 0.01, -0.01, 0.02],
                     protocol_mode="raw_adc",
                 )
             else:
                 line = sim.format_packet_line(
                     ts_ms,
-                    [bend] * 5 + [0.0, 0.0, 9.81, 0.01, -0.01, 0.02],
+                    bends + [0.0, 0.0, 9.81, 0.01, -0.01, 0.02],
                     protocol_mode="firmware_0_1",
                 )
         else:
@@ -1075,14 +1191,38 @@ def run_tkinter_dashboard(
                 if pose is None:
                     state["calibrating"] = False
                     _set_config_lock(False)
+                    def show_calib_report(rep: dict[str, dict[str, Any]]) -> None:
+                        summary_txt.delete("1.0", "end")
+                        summary_txt.insert("end", format_calibration_diagnostics(rep) + "\n")
                     path = eng.calibrate_from_streams(
                         *captures,
                         session_id=session_var.get(),
                         protocol_mode=protocol_var.get(),
                         glove_id=glove_var.get(),
                         adc_attenuation=adc_attenuation,
+                        on_report=show_calib_report,
                     )
                     calibration_var.set(f"Calibrated: {path.name}")
+                    prof = eng.calibration
+                    if prof is not None:
+                        summary_txt.insert(
+                            "end",
+                            "\n"
+                            + json.dumps(
+                                {
+                                    "calibration_file": path.name,
+                                    "protocol_mode": prof.protocol_mode,
+                                    "median_filter_size": prof.median_filter_size,
+                                    "flex_open": [round(v, 2) for v in prof.flex_open],
+                                    "flex_fist": [round(v, 2) for v in prof.flex_fist],
+                                    "flex_polarity": list(prof.flex_polarity),
+                                    "channel_snr": list(prof.channel_snr),
+                                    "channel_noise": list(prof.channel_noise),
+                                    "channel_repeatability": list(prof.channel_repeatability),
+                                },
+                                indent=2,
+                            ),
+                        )
                     status_var.set("Calibration complete. Ready to record.")
                 elif messagebox.askokcancel("Guided Calibration", f"Hold {pose} steady, then click OK for 2.5 seconds."):
                     ensure_stream_active()
@@ -1180,8 +1320,62 @@ def run_tkinter_dashboard(
         state["engine"].discard_staged_trial()
         record_once()
 
+    def run_finger_sensitivity():
+        try:
+            cancel_capture()
+            eng = state["engine"]
+            if mode_var.get() != "simulated" and not state["connected"]:
+                raise ValueError("Connect the glove COM port first.")
+            ensure_stream_active()
+            state["calibrating"] = True
+            _set_config_lock(True)
+            steps = iter([("open", "Hold OPEN hand flat and steady")] + [
+                (ch, f"Bend ONLY {ch.replace('flex_', '').upper()} finger and hold steady")
+                for ch in FLEX_CHANNELS
+            ])
+            captured: dict[str, list[str]] = {}
+            current_key: list[str] = [""]
+
+            def next_step(lines=None):
+                if lines is not None and current_key[0]:
+                    captured[current_key[0]] = lines
+                item = next(steps, None)
+                if item is None:
+                    state["calibrating"] = False
+                    _set_config_lock(False)
+                    report = eng.evaluate_finger_sensitivity(
+                        captured["open"],
+                        {ch: captured[ch] for ch in FLEX_CHANNELS},
+                        protocol_mode=protocol_var.get(),
+                    )
+                    summary_txt.delete("1.0", "end")
+                    summary_txt.insert("end", json.dumps({"finger_sensitivity_test": report}, indent=2))
+                    status_var.set(
+                        f"Finger Sensitivity: {report['overall_status']} | "
+                        f"unresponsive={len(report['unresponsive_fingers'])} | "
+                        f"low_range={len(report['low_range_fingers'])}"
+                    )
+                    return
+                key, prompt = item
+                current_key[0] = key
+                if messagebox.askokcancel("Finger Sensitivity Test", f"{prompt}, then click OK for 2.0 seconds."):
+                    ensure_stream_active()
+                    status_var.set(f"Testing {key}...")
+                    capture(2000, next_step, key)
+                else:
+                    state["calibrating"] = False
+                    _set_config_lock(False)
+                    status_var.set("Finger sensitivity test cancelled.")
+
+            next_step()
+        except Exception as exc:
+            state["calibrating"] = False
+            _set_config_lock(False)
+            fail(exc)
+
     ctrl = ttk.LabelFrame(root, text="4. Calibration, Recording & Model Controls", padding=8)
     ctrl.pack(fill="x", padx=10, pady=5)
+    ttk.Button(ctrl, text="Finger Sensitivity Test", command=run_finger_sensitivity).pack(side="left", padx=4)
     ttk.Button(ctrl, text="Guided Calibration", command=run_calib).pack(side="left", padx=4)
     ttk.Button(ctrl, text="Countdown & Record", command=record_once).pack(side="left", padx=4)
     ttk.Button(ctrl, text="Save Trial", command=save_trial).pack(side="left", padx=4)
@@ -1352,6 +1546,7 @@ def run_tkinter_dashboard(
                         pass
                     state[key] = None
     root.bind("<Destroy>", cancel_timer, add="+")
+    protocol_changed()
     refresh_gesture_choices()
     poll()
     try:
@@ -1386,11 +1581,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gesture", default="SIM_WORD_01")
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument("--duration-ms", type=int, default=2500)
+    parser.add_argument("--calibrate", action="store_true", help="Run interactive CLI Guided Calibration and exit")
+    parser.add_argument("--calib-duration-s", type=float, default=None, help="Fresh capture duration per calibration pose (default: 3.0s)")
+    parser.add_argument("--settle-s", type=float, default=1.0, help="Settling pause after Enter before clearing buffer and recording (default: 1.0s)")
+    parser.add_argument("--repeats", type=int, default=2, help="Number of OPEN/FIST repeats during CLI calibration (default: 2)")
     parser.add_argument("--data-root", type=Path, default=REPO_ROOT / "data")
     args = parser.parse_args(argv)
 
     if args.gui:
-        run_tkinter_dashboard(data_root=args.data_root, default_port=args.port,
+        run_tkinter_dashboard(data_root=args.data_root, default_port=args.port, default_protocol=args.protocol, default_mode=args.mode,
                              adc_attenuation=args.adc_attenuation)
         return 0
 
@@ -1398,6 +1597,109 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Pair simulated mode with sim input and genuine_isl_glove with serial.")
     eng = CollectorEngine(data_root=args.data_root, mode=args.mode)  # type: ignore[arg-type]
     eng.record_consent(args.participant, consented=args.consent)
+    if args.calibrate:
+        raw_argv = list(argv) if argv is not None else sys.argv[1:]
+        if args.calib_duration_s is not None:
+            dur_s = max(1.0, args.calib_duration_s)
+        elif "--duration-ms" in raw_argv:
+            dur_s = max(1.0, args.duration_ms / 1000.0)
+        else:
+            dur_s = 3.0
+        settle_s = max(0.0, args.settle_s)
+        repeats = max(1, args.repeats)
+        open_captures: list[list[str]] = []
+        fist_captures: list[list[str]] = []
+        rest_lines: list[str] = []
+        sim_step = 0
+
+        def _capture_pose(feed: SerialFeed | None, pose_key: str, label: str) -> list[str]:
+            nonlocal sim_step
+            if feed is not None:
+                input(f"\nMake {label} and press Enter: ")
+                sys.stdout.write(
+                    f"Settling {settle_s:.1f}s, flushing serial buffer, capturing {dur_s:.1f}s...\n"
+                )
+                sys.stdout.flush()
+                lines = feed.capture(dur_s, settle_s=settle_s, flush_uart=True)
+            else:
+                bend = {"open": 0.0, "fist": 1.0, "rest": 0.16}[pose_key]
+                n_samples = max(25, int(round(dur_s * TARGET_SAMPLE_RATE_HZ)))
+                base_ts = sim_step * (n_samples + 10) * 20
+                sim_step += 1
+                sim = eng._sim
+                lines = []
+                for i in range(n_samples):
+                    ts_ms = base_ts + i * 20
+                    if args.protocol == "flex_only":
+                        vals = [bend] * 5
+                    elif args.protocol in ("firmware_v1_raw", "raw_adc"):
+                        adc_val = float(round(sim.ADC_OPEN_BASE + bend * sim.ADC_SPAN))
+                        vals = [adc_val] * 5 + [0.0, 0.0, 9.80665, 0.01, -0.01, 0.02]
+                    else:
+                        vals = [bend] * 5 + [0.0, 0.0, 9.81, 0.01, -0.01, 0.02]
+                    lines.append(sim.format_packet_line(ts_ms, vals, protocol_mode=args.protocol))
+            _, vals_arr, _, _, _ = _parse_lines_to_arrays(
+                lines, protocol_mode=args.protocol, genuine=args.mode == "genuine_isl_glove"
+            )
+            if len(vals_arr) > 0:
+                meds = [round(float(x), 2) for x in np.median(vals_arr[:, :5], axis=0)]
+                sys.stdout.write(f"  {label} [{len(vals_arr)} samples]: median={meds}\n")
+            else:
+                sys.stdout.write(f"  {label} [0 valid samples received]\n")
+            sys.stdout.flush()
+            return lines
+
+        with SerialFeed(args.port, args.baud) if args.source == "serial" else nullcontext() as feed:
+            if feed is not None:
+                sys.stdout.write(f"Connected to {args.port}@{args.baud}. Waiting 2.0s for serial stabilization...\n")
+                sys.stdout.flush()
+                feed.flush_input(settle_s=2.0)
+            for rep_idx in range(1, repeats + 1):
+                suffix = f" ({rep_idx}/{repeats})" if repeats > 1 else ""
+                open_captures.append(_capture_pose(feed, "open", f"OPEN HAND{suffix}"))
+                fist_captures.append(_capture_pose(feed, "fist", f"CLOSED FIST{suffix}"))
+            if args.protocol == "flex_only":
+                rest_lines = open_captures[-1]
+            else:
+                rest_lines = _capture_pose(feed, "rest", "RELAXED REST (IMU baseline)")
+
+        def _print_report(rep: dict[str, dict[str, Any]]) -> None:
+            sys.stdout.write("\nPer-Finger Calibration Diagnostics (evaluated before accept/reject):\n")
+            sys.stdout.write(format_calibration_diagnostics(rep) + "\n")
+            sys.stdout.flush()
+
+        cal_path = eng.calibrate_from_streams(
+            open_captures[0],
+            fist_captures[0],
+            rest_lines,
+            open_repeat_streams=open_captures if repeats > 1 else None,
+            fist_repeat_streams=fist_captures if repeats > 1 else None,
+            on_report=_print_report,
+            session_id=args.session,
+            protocol_mode=args.protocol,
+            glove_id=args.glove,
+            adc_attenuation=args.adc_attenuation,
+        )
+        prof = eng.calibration
+        sys.stdout.write(
+            "\n"
+            + json.dumps(
+                {
+                    "calibration_path": str(cal_path),
+                    "protocol_mode": prof.protocol_mode if prof else args.protocol,
+                    "median_filter_size": prof.median_filter_size if prof else 1,
+                    "flex_open": [round(v, 2) for v in prof.flex_open] if prof else [],
+                    "flex_fist": [round(v, 2) for v in prof.flex_fist] if prof else [],
+                    "flex_polarity": list(prof.flex_polarity) if prof else [],
+                    "channel_snr": list(prof.channel_snr) if prof else [],
+                    "channel_noise": list(prof.channel_noise) if prof else [],
+                    "channel_repeatability": list(prof.channel_repeatability) if prof else [],
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        return 0
     if args.source == "serial":
         if args.calibration is None:
             parser.error("Supply --calibration for this wearer and session.")

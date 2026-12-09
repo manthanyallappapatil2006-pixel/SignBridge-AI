@@ -81,3 +81,7 @@ ISL Gesture -> 5 Flex + MPU6050 -> ESP32 (50 Hz, 115200 baud)
 The backend runs one predictor and broadcasts each accepted event as a complete JSON text frame at ws://<laptop-address>:<port>/ws (default 8000). Clients receive live events from connection time. Reconnect does not replay missed events. A slow consumer can be disconnected. The mobile handler validates each frame and advances its event ID before display, history or speech. Distinct IDs may carry the same words.
 
 GET /health reports predictor state, selected track/version, provenance, PID, retry count, last ID/error and client count. A waiting or streaming relay returns HTTP 200. Startup, disconnected and error return 503. Waiting with an open COM port does not establish sensor readiness.
+
+## Five-flex hardware option
+
+The esp32dev_flex_only target adds sensor_mode "flex_only" to v1.0 sensor frames and omits mpu6050_raw. ML must select the flex_only protocol explicitly. ADC order, sample rate, serial framing, timestamp, sequence, simulated provenance and PredictionEvent are the same as above. The five-channel stream requires its own wearer calibration and trained model. [Build and operate the fallback](FLEX_ONLY.md).

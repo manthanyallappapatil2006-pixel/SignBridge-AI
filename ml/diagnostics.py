@@ -19,9 +19,15 @@ from ml.firmware_adapter import (
     parse_firmware_line,
     protocol_mode_to_scale,
 )
-from ml.preprocess import CalibrationProfile, RollingSensorBuffer
+from ml.preprocess import (
+    CalibrationProfile,
+    DEFAULT_MIN_CALIB_SNR,
+    MIN_LOW_RANGE_ADC_SPAN,
+    RollingSensorBuffer,
+    STANDARD_ADC_SPAN,
+)
 from ml.protocol import (
-    ALL_CHANNELS,
+    input_channels,
     BAUD_RATE,
     FLEX_CHANNELS,
     TARGET_SAMPLE_RATE_HZ,
@@ -39,7 +45,14 @@ def benchmark_jsonl_bandwidth(
     protocol_mode: ProtocolMode = "firmware_0_1",
 ) -> dict[str, Any]:
     """Benchmark theoretical 8N1 UART load for typical and worst-case JSONL packets."""
-    if protocol_mode == "firmware_v1_raw":
+    if protocol_mode == "flex_only":
+        def frame(counter, adc):
+            return json.dumps({"protocol_version": "1.0", "sensor_mode": "flex_only",
+                               "timestamp_ms": counter, "sequence": counter, "flex_adc": adc},
+                              separators=(",", ":")) + "\n"
+        typical_line = frame(1234567, [1200, 1350, 1400, 1500, 1600])
+        worst_line = frame(4294967295, [4095] * 5)
+    elif protocol_mode == "firmware_v1_raw":
         typical_line = format_firmware_v1_jsonl(
             1234567,
             12345,
@@ -277,7 +290,7 @@ def analyze_sensor_stream(
 
     # Per-channel summary
     channel_stats: dict[str, dict[str, float]] = {}
-    for idx, ch_name in enumerate(ALL_CHANNELS):
+    for idx, ch_name in enumerate(input_channels(resolved_protocol)):
         col = arr[:, idx]
         channel_stats[ch_name] = {
             "min": round(float(np.min(col)), 4),
@@ -291,6 +304,7 @@ def analyze_sensor_stream(
     rail_lo, rail_hi = (1.0, 4094.0) if resolved_scale == "raw_adc" else (0.001, 0.999)
     saturated_channels: list[str] = []
     stuck_channels: list[str] = []
+    low_range_channels: list[str] = []
     for idx, ch_name in enumerate(FLEX_CHANNELS):
         col = arr[:, idx]
         frac_lo = float(np.mean(col <= rail_lo))
@@ -298,14 +312,25 @@ def analyze_sensor_stream(
         if len(col) >= 15 and (frac_lo >= 0.98 or frac_hi >= 0.98):
             saturated_channels.append(ch_name)
         if movement_expected:
-            req_span = 150.0 if resolved_scale == "raw_adc" else min_guided_flex_span
-            if float(np.max(col) - np.min(col)) < req_span:
+            span = float(np.max(col) - np.min(col))
+            if resolved_scale == "raw_adc":
+                step_diffs = np.abs(np.diff(col)) if len(col) > 1 else np.zeros(1)
+                noise_est = max(1.4826 * float(np.median(step_diffs)) / np.sqrt(2.0), 0.5)
+                snr = span / noise_est
+                channel_stats[ch_name]["snr_estimate"] = round(snr, 2)
+                if span < MIN_LOW_RANGE_ADC_SPAN or snr < DEFAULT_MIN_CALIB_SNR:
+                    stuck_channels.append(ch_name)
+                elif span < STANDARD_ADC_SPAN:
+                    low_range_channels.append(ch_name)
+            elif span < min_guided_flex_span:
                 stuck_channels.append(ch_name)
 
     # IMU gravity & gyro rest stability sanity check (resting Earth gravity ~9.81 m/s^2)
-    accel_mean_norm = float(np.linalg.norm(arr[:, 5:8].mean(axis=0)))
-    gyro_rms = float(np.sqrt(np.mean(arr[:, 8:11] ** 2)))
-    gyro_std = float(np.mean(np.std(arr[:, 8:11], axis=0)))
+    accel_mean_norm = gyro_rms = gyro_std = None
+    if resolved_protocol != "flex_only":
+        accel_mean_norm = float(np.linalg.norm(arr[:, 5:8].mean(axis=0)))
+        gyro_rms = float(np.sqrt(np.mean(arr[:, 8:11] ** 2)))
+        gyro_std = float(np.mean(np.std(arr[:, 8:11], axis=0)))
 
     warnings: list[str] = []
     corrective_actions: list[str] = []
@@ -335,7 +360,7 @@ def analyze_sensor_stream(
     if baud_utilization_pct > 80.0:
         warnings.append(f"High UART utilization ({baud_utilization_pct:.1f}%): risk of TX buffer jitter.")
         corrective_actions.append("Reduce JSON whitespace or coordinate compact packet format with Member 2.")
-    if accel_mean_norm < 4.0:
+    if accel_mean_norm is not None and accel_mean_norm < 4.0:
         warnings.append(
             f"Mean accel magnitude is {accel_mean_norm:.2f} (expected ~9.81 m/s^2); check if firmware sent 'g' instead of m/s^2."
         )
@@ -351,6 +376,14 @@ def analyze_sensor_stream(
         corrective_actions.append("Check USB power stability and ESP32 brownout/reset causes.")
     if stuck_channels:
         corrective_actions.append(f"Inspect flex sensor wiring/divider on stuck channel(s): {stuck_channels}.")
+    if low_range_channels:
+        warnings.append(
+            f"Low ADC span (<{int(STANDARD_ADC_SPAN)} counts) with usable SNR on {low_range_channels}; "
+            "adaptive median-filtered calibration is required."
+        )
+        corrective_actions.append(
+            f"Use adaptive per-finger calibration and Finger Sensitivity Test for low-range channel(s): {low_range_channels}."
+        )
     if saturated_channels:
         corrective_actions.append(
             f"Electrical rail saturation on {saturated_channels}: adjust pull-down resistor or ADC attenuation."
@@ -408,10 +441,11 @@ def analyze_sensor_stream(
                                if len(ts) > 1 and np.all(diffs > 0) else None),
         "bytes_per_sec": round(bytes_per_sec, 1),
         "baud_utilization_pct": round(baud_utilization_pct, 2),
-        "accel_mean_norm_ms2": round(accel_mean_norm, 3),
-        "gyro_rms_rads": round(gyro_rms, 4),
-        "gyro_std_rads": round(gyro_std, 4),
+        "accel_mean_norm_ms2": round(accel_mean_norm, 3) if accel_mean_norm is not None else None,
+        "gyro_rms_rads": round(gyro_rms, 4) if gyro_rms is not None else None,
+        "gyro_std_rads": round(gyro_std, 4) if gyro_std is not None else None,
         "stuck_channels": stuck_channels,
+        "low_range_channels": low_range_channels,
         "saturated_channels": saturated_channels,
         "calibration_quality": calib_info,
         "channel_stats": channel_stats,
@@ -443,6 +477,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(
             json.dumps(
                 {
+                    "flex_only": benchmark_jsonl_bandwidth(baud_rate=args.baud, protocol_mode="flex_only"),
                     "firmware_v1_raw": benchmark_jsonl_bandwidth(baud_rate=args.baud, protocol_mode="firmware_v1_raw"),
                     "firmware_0_1": benchmark_jsonl_bandwidth(baud_rate=args.baud, protocol_mode="firmware_0_1"),
                     "raw_adc": benchmark_jsonl_bandwidth(baud_rate=args.baud, protocol_mode="raw_adc"),

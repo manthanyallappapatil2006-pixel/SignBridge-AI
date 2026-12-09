@@ -7,10 +7,10 @@ import json
 import math
 from typing import Any, Literal, Sequence
 
-from ml.protocol import N_CHANNELS, SensorPacket
+from ml.protocol import SensorPacket
 
-ProtocolMode = Literal["firmware_v1_raw", "firmware_0_1", "raw_adc"]
-VALID_PROTOCOL_MODES: tuple[str, ...] = ("firmware_v1_raw", "firmware_0_1", "raw_adc")
+ProtocolMode = Literal["firmware_v1_raw", "firmware_0_1", "raw_adc", "flex_only"]
+VALID_PROTOCOL_MODES: tuple[str, ...] = ("firmware_v1_raw", "firmware_0_1", "raw_adc", "flex_only")
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("1.0",)
 
 ACCEL_RANGE_G_EXPECTED = 2
@@ -67,6 +67,8 @@ class FirmwareConfig:
 
     @property
     def units_summary(self) -> dict[str, str]:
+        if self.protocol_mode == "flex_only":
+            return {"wire_flex": "raw_adc_12bit (0..4095)", "ml_flex": "raw_adc"}
         if self.protocol_mode == "firmware_v1_raw":
             return {
                 "wire_flex": "raw_adc_12bit (0..4095)",
@@ -99,8 +101,10 @@ class FirmwareConfig:
             "preprocessing_version": self.preprocessing_version,
             "adc_resolution_bits": self.adc_resolution_bits,
             "adc_attenuation": self.adc_attenuation,
-            "accel_range_g": f"±{self.accel_range_g}g",
-            "gyro_range_dps": f"±{self.gyro_range_dps}dps",
+            **({} if self.protocol_mode == "flex_only" else {
+                "accel_range_g": f"±{self.accel_range_g}g",
+                "gyro_range_dps": f"±{self.gyro_range_dps}dps",
+            }),
             "sensor_units": self.units_summary,
         }
 
@@ -263,16 +267,24 @@ def parse_firmware_line(
     else:
         cfg = None
 
-    if cfg is not None and cfg.protocol_mode == "firmware_v1_raw":
+    if cfg is not None and cfg.protocol_mode in ("firmware_v1_raw", "flex_only"):
+        mode = cfg.protocol_mode
+        flex_only = mode == "flex_only"
+        required = (V1_RAW_KEYS - {"mpu6050_raw"} | {"sensor_mode"}) if flex_only else V1_RAW_KEYS
         if has_canon_keys:
             return ParsedFirmwareLine(kind="error", error="protocol_mismatch", detected_protocol="canonical")
+        if (flex_only and "mpu6050_raw" in obj) or (not flex_only and obj.get("sensor_mode") == "flex_only"):
+            return ParsedFirmwareLine(kind="error", error="protocol_mismatch", detected_protocol=mode)
         simulated = obj.get("data_source") == "simulated"
-        extra = keys - V1_RAW_KEYS - ({"data_source"} if simulated else set())
+        extra = keys - required - ({"data_source"} if simulated else set())
         if extra:
-            return ParsedFirmwareLine(kind="error", error="unexpected_field", detected_protocol="firmware_v1_raw")
-        missing = [k for k in ("protocol_version", "timestamp_ms", "sequence", "flex_adc", "mpu6050_raw") if k not in obj]
+            return ParsedFirmwareLine(kind="error", error="unexpected_field", detected_protocol=mode)
+        missing = required - keys
         if missing:
-            return ParsedFirmwareLine(kind="error", error="missing_field", detected_protocol="firmware_v1_raw")
+            return ParsedFirmwareLine(kind="error", error="missing_field", detected_protocol=mode)
+
+        if flex_only and obj["sensor_mode"] != "flex_only":
+            return ParsedFirmwareLine(kind="error", error="protocol_mismatch", detected_protocol=mode)
 
         proto_ver = obj["protocol_version"]
         if not isinstance(proto_ver, str) or proto_ver not in SUPPORTED_PROTOCOL_VERSIONS:
@@ -281,39 +293,39 @@ def parse_firmware_line(
         ts_raw = obj["timestamp_ms"]
         seq_raw = obj["sequence"]
         if isinstance(ts_raw, float) and not math.isfinite(ts_raw):
-            return ParsedFirmwareLine(kind="error", error="non_finite", detected_protocol="firmware_v1_raw")
+            return ParsedFirmwareLine(kind="error", error="non_finite", detected_protocol=mode)
         if not _is_strict_int(ts_raw) or not 0 <= ts_raw <= 2**32 - 1:
-            return ParsedFirmwareLine(kind="error", error="invalid_timestamp", detected_protocol="firmware_v1_raw")
+            return ParsedFirmwareLine(kind="error", error="invalid_timestamp", detected_protocol=mode)
         if isinstance(seq_raw, float) and not math.isfinite(seq_raw):
-            return ParsedFirmwareLine(kind="error", error="non_finite", detected_protocol="firmware_v1_raw")
+            return ParsedFirmwareLine(kind="error", error="non_finite", detected_protocol=mode)
         if not _is_strict_int(seq_raw) or not 0 <= seq_raw <= 2**32 - 1:
-            return ParsedFirmwareLine(kind="error", error="invalid_sequence", detected_protocol="firmware_v1_raw")
+            return ParsedFirmwareLine(kind="error", error="invalid_sequence", detected_protocol=mode)
 
         flex_raw = obj["flex_adc"]
-        mpu_raw = obj["mpu6050_raw"]
-        if not isinstance(flex_raw, list) or not isinstance(mpu_raw, list) or len(flex_raw) != 5 or len(mpu_raw) != 6:
-            return ParsedFirmwareLine(kind="error", error="wrong_shape", detected_protocol="firmware_v1_raw")
+        mpu_raw = [] if flex_only else obj["mpu6050_raw"]
+        if not isinstance(flex_raw, list) or not isinstance(mpu_raw, list) or len(flex_raw) != 5 or len(mpu_raw) != (0 if flex_only else 6):
+            return ParsedFirmwareLine(kind="error", error="wrong_shape", detected_protocol=mode)
 
         for x in flex_raw:
             if isinstance(x, float) and not math.isfinite(x):
-                return ParsedFirmwareLine(kind="error", error="non_finite", detected_protocol="firmware_v1_raw")
+                return ParsedFirmwareLine(kind="error", error="non_finite", detected_protocol=mode)
             if not _is_strict_int(x):
-                return ParsedFirmwareLine(kind="error", error="invalid_sensor_type", detected_protocol="firmware_v1_raw")
+                return ParsedFirmwareLine(kind="error", error="invalid_sensor_type", detected_protocol=mode)
             if not 0 <= x <= ADC_MAX_COUNT:
-                return ParsedFirmwareLine(kind="error", error="out_of_range_adc", detected_protocol="firmware_v1_raw")
+                return ParsedFirmwareLine(kind="error", error="out_of_range_adc", detected_protocol=mode)
 
         for x in mpu_raw:
             if isinstance(x, float) and not math.isfinite(x):
-                return ParsedFirmwareLine(kind="error", error="non_finite", detected_protocol="firmware_v1_raw")
+                return ParsedFirmwareLine(kind="error", error="non_finite", detected_protocol=mode)
             if not _is_strict_int(x):
-                return ParsedFirmwareLine(kind="error", error="invalid_sensor_type", detected_protocol="firmware_v1_raw")
+                return ParsedFirmwareLine(kind="error", error="invalid_sensor_type", detected_protocol=mode)
             if not -32768 <= x <= 32767:
-                return ParsedFirmwareLine(kind="error", error="out_of_range_imu", detected_protocol="firmware_v1_raw")
+                return ParsedFirmwareLine(kind="error", error="out_of_range_imu", detected_protocol=mode)
 
-        accel_si, gyro_si = convert_raw_mpu6050(mpu_raw, config=cfg)
-        vals = (*(float(v) for v in flex_raw), *accel_si, *gyro_si)
-        if len(vals) != N_CHANNELS:
-            return ParsedFirmwareLine(kind="error", error="wrong_shape")
+        vals = tuple(map(float, flex_raw))
+        if not flex_only:
+            accel_si, gyro_si = convert_raw_mpu6050(mpu_raw, config=cfg)
+            vals += (*accel_si, *gyro_si)
         return ParsedFirmwareLine(
             kind="sensor",
             packet=SensorPacket(
@@ -322,9 +334,9 @@ def parse_firmware_line(
                 raw_bytes=raw_bytes,
                 sequence=seq_raw,
                 simulated=simulated,
-                protocol_mode="firmware_v1_raw",
+                protocol_mode=mode,
             ),
-            detected_protocol="firmware_v1_raw",
+            detected_protocol=mode,
         )
 
     # Canonical modes: explicit firmware_0_1 / raw_adc or legacy unspecified canonical

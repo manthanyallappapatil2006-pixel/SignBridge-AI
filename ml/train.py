@@ -24,6 +24,7 @@ from ml.evaluate import DataLeakageError, check_promotion_gate, evaluate_estimat
 from ml.features import FeatureConfigName
 from ml.protocol import (
     ALL_CHANNELS,
+    input_channels,
     BACKGROUND_LABELS,
     ChannelMismatchError,
     DEFAULT_LABELS_PATH,
@@ -109,12 +110,17 @@ def run_training_workflow(
     if allowed_gestures is not None:
         trials = [trial for trial in trials if trial.gesture in allowed_gestures]
 
+    if not trials:
+        raise ValueError("No trials match the selected vocabulary.")
+    channels = input_channels(trials[0].protocol_mode)
     excluded_set = set(exclude_channels)
-    unknown_ex = excluded_set - set(ALL_CHANNELS)
+    unknown_ex = excluded_set - set(channels)
     if unknown_ex:
         raise ChannelMismatchError(f"Unknown channel(s) in exclude_channels: {sorted(unknown_ex)}")
-    active_channels = tuple(ch for ch in ALL_CHANNELS if ch not in excluded_set)
-    if len(active_channels) < 6:
+    active_channels = tuple(ch for ch in channels if ch not in excluded_set)
+    if len(channels) == 5 and excluded_set:
+        raise ChannelMismatchError("Flex-only models require all five flex channels.")
+    if len(channels) != 5 and len(active_channels) < 6:
         raise ChannelMismatchError("At least 6 active channels are required.")
 
     assignments = {}
@@ -269,8 +275,7 @@ def run_training_workflow(
         "sensor_channels": list(active_channels),
         "sensor_units": {
             "flex": dataset_scale_mode,
-            "accel": "m/s^2",
-            "gyro": "rad/s",
+            **({} if dataset_protocol_mode == "flex_only" else {"accel": "m/s^2", "gyro": "rad/s"}),
         },
         "requires_wearer_calibration": True,
     }

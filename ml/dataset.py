@@ -12,7 +12,7 @@ import numpy as np
 
 from ml.features import FeatureConfigName, extract_features_batch, feature_names
 from ml.preprocess import slice_trial_windows
-from ml.protocol import ALL_CHANNELS, N_CHANNELS, ProvenanceError, validate_data_source
+from ml.protocol import ALL_CHANNELS, input_channels, ProvenanceError, validate_data_source
 
 
 @dataclass(frozen=True)
@@ -97,11 +97,12 @@ def load_trial_pair(csv_path: Path, *, require_genuine: bool = False) -> TrialRe
     with csv_path.open("r", newline="", encoding="utf-8") as fh:
         reader = csv.reader(fh)
         header = next(reader, None)
-        expected_header = ["timestamp_ms", *ALL_CHANNELS]
+        channels = input_channels(meta.get("protocol_mode"))
+        expected_header = ["timestamp_ms", *channels]
         if header != expected_header:
             raise ValueError(f"Invalid CSV header in {csv_path}: {header!r} != {expected_header!r}")
         for line_idx, row in enumerate(reader, start=2):
-            if len(row) != 1 + N_CHANNELS:
+            if len(row) != 1 + len(channels):
                 raise ValueError(f"Malformed row at {csv_path}:{line_idx}")
             timestamps.append(int(row[0]))
             rows.append([float(v) for v in row[1:]])
@@ -119,7 +120,7 @@ def load_trial_pair(csv_path: Path, *, require_genuine: bool = False) -> TrialRe
     scale_mode = str(
         meta.get("input_scale_mode")
         or meta.get("quality", {}).get("input_scale_mode")
-        or ("raw_adc" if proto_mode == "firmware_v1_raw" else proto_mode)
+        or ("raw_adc" if proto_mode in ("firmware_v1_raw", "flex_only") else proto_mode)
     )
     prep_ver = str(meta.get("preprocessing_version") or "v1.0")
 
@@ -134,7 +135,7 @@ def load_trial_pair(csv_path: Path, *, require_genuine: bool = False) -> TrialRe
         if (not meta.get("split") or quality.get("n_samples") != len(rows)
                 or quality.get("input_scale_mode") != scale_mode or quality.get("protocol_mode") != proto_mode
                 or trial_id != csv_path.stem or meta.get("recording_id") != trial_id
-                or meta.get("gesture_label") != gesture or meta.get("channels") != list(ALL_CHANNELS)
+                or meta.get("gesture_label") != gesture or meta.get("channels") != list(channels)
                 or meta.get("n_samples") != len(rows) or meta.get("observed_packet_count") != len(rows)
                 or meta.get("duration_ms") != timestamps[-1] - timestamps[0] or np.any(np.diff(timestamps) <= 0)):
             raise ProvenanceError(f"Inconsistent trial metadata for {csv_path}")
@@ -200,7 +201,7 @@ def audit_dataset_integrity(data_dir: Path) -> dict[str, Any]:
         if csv_path.with_suffix(".meta.json") in meta_files:
             try:
                 record = load_trial_pair(csv_path)
-                if record.protocol_mode == "firmware_v1_raw" and record.raw_jsonl_path is None:
+                if record.protocol_mode in ("firmware_v1_raw", "flex_only") and record.raw_jsonl_path is None:
                     raise ProvenanceError("Missing raw-first telemetry")
             except (KeyError, IndexError, TypeError, ValueError, OSError) as exc:
                 invalid.append(f"{csv_path}: {exc}")

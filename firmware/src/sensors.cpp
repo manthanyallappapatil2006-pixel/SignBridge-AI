@@ -1,6 +1,8 @@
 #include "sensors.h"
 #include "config.h"
+#ifndef SIGNBRIDGE_FLEX_ONLY
 #include <Wire.h>
+#endif
 
 namespace {
 
@@ -13,6 +15,7 @@ const uint8_t FLEX_SENSOR_PINS[FLEX_SENSOR_COUNT] = {
     FLEX_LITTLE_PIN,
 };
 
+#ifndef SIGNBRIDGE_FLEX_ONLY
 const uint8_t MPU6050_WHO_AM_I = 0x75;
 const uint8_t MPU6050_PWR_MGMT_1 = 0x6B;
 const uint8_t MPU6050_GYRO_CONFIG = 0x1B;
@@ -76,6 +79,7 @@ int16_t decodeSignedWord(const uint8_t *bytes) {
   return static_cast<int16_t>(raw);
 }
 #endif
+#endif
 
 } // namespace
 
@@ -89,6 +93,9 @@ bool initializeSensors() {
     pinMode(pin, INPUT);
   }
 
+#ifdef SIGNBRIDGE_FLEX_ONLY
+  return true;
+#else
   resetI2CBus();
   if (!Wire.begin(MPU6050_SDA_PIN, MPU6050_SCL_PIN)) {
     return false;
@@ -116,6 +123,7 @@ bool initializeSensors() {
   return readRegister(MPU6050_ACCEL_CONFIG, accelConfig) && accelConfig == 0x00 &&
          readRegister(MPU6050_GYRO_CONFIG, gyroConfig) && gyroConfig == 0x00;
 #endif
+#endif
 }
 
 bool readSensorPacket(SensorPacket &packet) {
@@ -141,6 +149,7 @@ bool readSensorPacket(SensorPacket &packet) {
     packet.flex_adc[index] = static_cast<uint16_t>(reading);
   }
 
+#ifndef SIGNBRIDGE_FLEX_ONLY
   uint8_t imuBytes[14] = {};
   if (!readRegisters(MPU6050_ACCEL_XOUT_H, imuBytes, sizeof(imuBytes))) {
     return false;
@@ -150,6 +159,7 @@ bool readSensorPacket(SensorPacket &packet) {
     packet.mpu6050_raw[axis] = decodeSignedWord(&imuBytes[axis * 2]);
     packet.mpu6050_raw[axis + 3] = decodeSignedWord(&imuBytes[8 + axis * 2]);
   }
+#endif
   return true;
 #endif
 }

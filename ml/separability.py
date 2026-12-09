@@ -19,7 +19,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from ml.dataset import build_window_dataset, load_dataset_trials
-from ml.protocol import ALL_CHANNELS, FLEX_CHANNELS
+from ml.protocol import FLEX_CHANNELS, input_channels
 
 
 def evaluate_pilot_separability(
@@ -32,10 +32,15 @@ def evaluate_pilot_separability(
 ) -> dict[str, Any]:
     """Evaluate pairwise gesture separability, subspace aliasing, and per-channel Fisher ratios."""
     trials = load_dataset_trials(data_dir, allowed_gestures=allowed_gestures)
+    protocols = {trial.protocol_mode for trial in trials}
+    if len(protocols) != 1:
+        raise ValueError("Use a single sensor protocol for pilot analysis.")
+    channels = input_channels(trials[0].protocol_mode)
     ds = build_window_dataset(
         trials,
         window_duration_ms=window_duration_ms,
         hop_ms=200,
+        active_channels=channels,
         feature_config="baseline_66",
     )
 
@@ -61,7 +66,7 @@ def evaluate_pilot_separability(
 
     similar_flex_pairs: list[dict[str, Any]] = []
     similar_motion_pairs: list[dict[str, Any]] = []
-    pair_distances: dict[tuple[str, str], tuple[float, float]] = {}
+    pair_distances: dict[tuple[str, str], tuple[float, float | None]] = {}
 
     for i in range(len(labels)):
         for j in range(i + 1, len(labels)):
@@ -71,12 +76,12 @@ def evaluate_pilot_separability(
                 np.linalg.norm(centroids_flex[a] - centroids_flex[b]) / np.sqrt(max(1, len(flex_cols)))
             )
             d_imu = float(
-                np.linalg.norm(centroids_imu[a] - centroids_imu[b]) / np.sqrt(max(1, len(imu_cols)))
-            )
+                np.linalg.norm(centroids_imu[a] - centroids_imu[b]) / np.sqrt(len(imu_cols))
+            ) if imu_cols else None
             pair_distances[(a, b)] = (d_flex, d_imu)
             if d_flex < subspace_dist_threshold / np.sqrt(5):
                 similar_flex_pairs.append({"pair": [a, b], "rms_z_distance": round(d_flex, 3)})
-            if d_imu < subspace_dist_threshold / np.sqrt(6):
+            if d_imu is not None and d_imu < subspace_dist_threshold / np.sqrt(6):
                 similar_motion_pairs.append({"pair": [a, b], "rms_z_distance": round(d_imu, 3)})
 
     # Leave-One-Trial-Out (zero window leakage) k-NN probe inside a leakage-free Pipeline
@@ -109,6 +114,7 @@ def evaluate_pilot_separability(
             if mutual_err >= confusion_threshold or max_dir_err >= (confusion_threshold * 1.5):
                 d_flex, d_imu = pair_distances[(a, b)]
                 cause = (
+                    "similar_finger_flex" if d_imu is None else
                     "both_flex_and_imu_insufficient"
                     if (d_flex < 0.8 and d_imu < 0.8)
                     else ("similar_finger_flex" if d_flex <= d_imu else "similar_wrist_motion")
@@ -119,7 +125,7 @@ def evaluate_pilot_separability(
                         "mutual_confusion_rate": round(mutual_err, 3),
                         "max_directional_error": round(max_dir_err, 3),
                         "flex_rms_z": round(d_flex, 3),
-                        "imu_rms_z": round(d_imu, 3),
+                        "imu_rms_z": round(d_imu, 3) if d_imu is not None else None,
                         "likely_cause": cause,
                         "recommendation": f"Replace one of ({a}, {b}) with a more biomechanically distinct ISLRTC sign.",
                     }
@@ -129,7 +135,7 @@ def evaluate_pilot_separability(
     # Index 0..10 in baseline_66 correspond to mean_<ch>, 11..21 correspond to std_<ch>
     channel_discriminability: dict[str, dict[str, Any]] = {}
     noisy_or_unstable_channels: list[str] = []
-    for ch_idx, ch_name in enumerate(ALL_CHANNELS):
+    for ch_idx, ch_name in enumerate(channels):
         ch_means_per_win = ds.X[:, ch_idx]
         class_means = [float(ch_means_per_win[ds.y == lbl].mean()) for lbl in labels]
         class_vars = [float(ch_means_per_win[ds.y == lbl].var()) for lbl in labels]

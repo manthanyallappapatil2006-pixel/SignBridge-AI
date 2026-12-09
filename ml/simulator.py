@@ -25,7 +25,7 @@ from ml.firmware_adapter import (
     invert_si_to_mpu6050_raw,
 )
 from ml.protocol import (
-    ALL_CHANNELS,
+    input_channels,
     BACKGROUND_LABELS,
     MonotonicEventIdGenerator,
     PredictionEvent,
@@ -144,7 +144,7 @@ class VirtualGloveSimulator:
         sequence: int | None = None,
     ) -> str:
         mode = protocol_mode or self.protocol_mode
-        if mode == "firmware_v1_raw":
+        if mode in ("firmware_v1_raw", "flex_only"):
             seq = self._seq if sequence is None else int(sequence)
             if sequence is None:
                 self._seq = (self._seq + 1) & 0xFFFFFFFF
@@ -162,6 +162,10 @@ class VirtualGloveSimulator:
                 elif idx in self.faults.stuck_channels:
                     st = self.faults.stuck_channels[idx]
                     flex_raw[idx] = int(round(st)) if st > 1.5 else self.normalized_to_adc([st])[0]
+            if mode == "flex_only":
+                return json.dumps({"protocol_version": "1.0", "sensor_mode": "flex_only",
+                                   "timestamp_ms": int(timestamp_ms), "sequence": seq,
+                                   "flex_adc": flex_raw, "data_source": "simulated"}) + "\n"
             mpu_raw = invert_si_to_mpu6050_raw(values[5:8], values[8:11])
             return format_firmware_v1_jsonl(int(timestamp_ms), seq, flex_raw, mpu_raw, simulated=True)
         if mode == "raw_adc":
@@ -181,6 +185,7 @@ class VirtualGloveSimulator:
         pose: str,
         *,
         duration_ms: int = 2500,
+        protocol_mode: ProtocolMode | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Generate clean calibration pose arrays (open, fist, rest) in normalized [0..1]+SI units."""
         bend_map = {"open": 0.02, "fist": 0.96, "rest": 0.16}
@@ -189,12 +194,16 @@ class VirtualGloveSimulator:
         n_samples = max(5, int(round(duration_ms * self.sample_rate_hz / 1000.0)))
         period_ms = 1000.0 / self.sample_rate_hz
         timestamps = np.empty(n_samples, dtype=np.int64)
-        values = np.empty((n_samples, 11), dtype=np.float64)
+        width = len(input_channels(protocol_mode or self.protocol_mode))
+        values = np.empty((n_samples, width), dtype=np.float64)
         base_bend = bend_map[pose]
         for i in range(n_samples):
             self._clock_ms += period_ms
             timestamps[i] = int(round(self._clock_ms))
             flex = np.clip(base_bend + self.rng.normal(0.0, 0.006, size=5), 0.0, 1.0)
+            if width == 5:
+                values[i] = flex
+                continue
             accel = np.array([0.05, -0.04, 9.80665]) + self.rng.normal(0.0, 0.03, size=3)
             gyro = np.array([0.005, -0.004, 0.003]) + self.rng.normal(0.0, 0.005, size=3)
             values[i] = np.concatenate([flex, accel, gyro])
@@ -208,7 +217,7 @@ class VirtualGloveSimulator:
         protocol_mode: ProtocolMode | None = None,
         realtime: bool = False,
     ) -> Iterator[str]:
-        timestamps, values = self.synthesize_calibration_pose(pose, duration_ms=duration_ms)
+        timestamps, values = self.synthesize_calibration_pose(pose, duration_ms=duration_ms, protocol_mode=protocol_mode)
         period_s = 1.0 / self.sample_rate_hz
         mode = protocol_mode or self.protocol_mode
         for ts, row in zip(timestamps, values):
@@ -222,8 +231,9 @@ class VirtualGloveSimulator:
         *,
         duration_ms: int = 2500,
         session_offset_scale: float = 0.015,
+        protocol_mode: ProtocolMode | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Return clean (timestamps_ms, values_n_x_11) before serial wire faults."""
+        """Return clean (timestamps_ms, values_n_x_channels) before serial wire faults."""
         validate_sim_label(label)
         n_samples = max(5, int(round(duration_ms * self.sample_rate_hz / 1000.0)))
         period_ms = 1000.0 / self.sample_rate_hz
@@ -238,7 +248,8 @@ class VirtualGloveSimulator:
         speed_scale = float(self.rng.uniform(0.85, 1.15))
 
         timestamps = np.empty(n_samples, dtype=np.int64)
-        values = np.empty((n_samples, 11), dtype=np.float64)
+        width = len(input_channels(protocol_mode or self.protocol_mode))
+        values = np.empty((n_samples, width), dtype=np.float64)
 
         for i in range(n_samples):
             jitter = float(self.rng.normal(0.0, self.faults.jitter_std_ms))
@@ -264,34 +275,39 @@ class VirtualGloveSimulator:
             if is_dyn:
                 wave = np.sin(2.0 * np.pi * freq_hz * t_sec + np.arange(5) * 0.4)
                 flex = np.clip(flex_base + trial_flex_shift + 0.14 * phase_env * wave, 0.0, 1.0)
-                lin_acc = 1.8 * phase_env * np.array(
-                    [
-                        np.sin(2.0 * np.pi * freq_hz * t_sec),
-                        np.cos(2.0 * np.pi * freq_hz * t_sec),
-                        0.5 * np.sin(4.0 * np.pi * freq_hz * t_sec),
-                    ]
-                )
-                gyro = 1.6 * phase_env * np.array(
-                    [
-                        np.cos(2.0 * np.pi * freq_hz * t_sec),
-                        np.sin(2.0 * np.pi * freq_hz * t_sec + 0.5),
-                        0.7 * np.cos(2.0 * np.pi * freq_hz * t_sec - 0.3),
-                    ]
-                )
             else:
                 flex = np.clip(flex_base + trial_flex_shift, 0.0, 1.0)
-                lin_acc = np.zeros(3)
-                gyro = np.zeros(3)
 
             flex_noisy = np.clip(
                 flex + self.rng.normal(0.0, self.faults.flex_noise_std, size=5), 0.0, 1.0
             )
-            accel_noisy = (
-                grav_base + lin_acc + self.rng.normal(0.0, self.faults.accel_noise_std, size=3)
-            )
-            gyro_noisy = gyro + self.rng.normal(0.0, self.faults.gyro_noise_std, size=3)
+            row = flex_noisy
+            if width > 5:
+                if is_dyn:
+                    lin_acc = 1.8 * phase_env * np.array(
+                        [
+                            np.sin(2.0 * np.pi * freq_hz * t_sec),
+                            np.cos(2.0 * np.pi * freq_hz * t_sec),
+                            0.5 * np.sin(4.0 * np.pi * freq_hz * t_sec),
+                        ]
+                    )
+                    gyro = 1.6 * phase_env * np.array(
+                        [
+                            np.cos(2.0 * np.pi * freq_hz * t_sec),
+                            np.sin(2.0 * np.pi * freq_hz * t_sec + 0.5),
+                            0.7 * np.cos(2.0 * np.pi * freq_hz * t_sec - 0.3),
+                        ]
+                    )
+                else:
+                    lin_acc = np.zeros(3)
+                    gyro = np.zeros(3)
 
-            row = np.concatenate([flex_noisy, accel_noisy, gyro_noisy])
+                accel_noisy = (
+                    grav_base + lin_acc + self.rng.normal(0.0, self.faults.accel_noise_std, size=3)
+                )
+                gyro_noisy = gyro + self.rng.normal(0.0, self.faults.gyro_noise_std, size=3)
+
+                row = np.concatenate([flex_noisy, accel_noisy, gyro_noisy])
             for ch, stuck_val in self.faults.stuck_channels.items():
                 row[ch] = stuck_val
             for ch, sat_val in self.faults.saturated_channels.items():
@@ -312,7 +328,7 @@ class VirtualGloveSimulator:
         mode = protocol_mode or self.protocol_mode
         if self.faults.emit_startup_status:
             yield format_firmware_status_jsonl("SignBridge firmware started")
-        timestamps, values = self.synthesize_trial_arrays(label, duration_ms=duration_ms)
+        timestamps, values = self.synthesize_trial_arrays(label, duration_ms=duration_ms, protocol_mode=mode)
         period_s = 1.0 / self.sample_rate_hz
         corrupted_emitted = False
         last_valid_line: str | None = None
@@ -322,7 +338,7 @@ class VirtualGloveSimulator:
             if self.faults.seq_reset_at_index is not None and i == self.faults.seq_reset_at_index:
                 self._seq = 0
             if self.faults.drop_prob > 0.0 and self.rng.random() < self.faults.drop_prob:
-                if mode == "firmware_v1_raw":
+                if mode in ("firmware_v1_raw", "flex_only"):
                     self._seq = (self._seq + 1) & 0xFFFFFFFF
                 continue
             if self.faults.corrupt_prob > 0.0 and self.rng.random() < self.faults.corrupt_prob:
@@ -406,6 +422,9 @@ def save_trial_files(
     extra_meta: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
     """Atomically write paired CSV + .meta.json (and optional .raw.jsonl) files."""
+    channels = input_channels((extra_meta or {}).get("protocol_mode"))
+    if np.shape(values) != (len(timestamps_ms), len(channels)):
+        raise ValueError("Trial dimensions do not match the selected protocol.")
     trial_dir.mkdir(parents=True, exist_ok=True)
     csv_path = trial_dir / f"{trial_id}.csv"
     meta_path = trial_dir / f"{trial_id}.meta.json"
@@ -424,7 +443,7 @@ def save_trial_files(
             raise FileExistsError(f"Trial {trial_id} already exists or is incomplete")
         with csv_tmp.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh)
-            writer.writerow(["timestamp_ms", *ALL_CHANNELS])
+            writer.writerow(["timestamp_ms", *channels])
             for ts, row in zip(timestamps_ms, values):
                 writer.writerow([int(ts), *[f"{float(v):.5f}" for v in row]])
 
@@ -446,7 +465,7 @@ def save_trial_files(
             "n_samples": int(len(timestamps_ms)),
             "observed_packet_count": int(len(timestamps_ms)),
             "duration_ms": int(timestamps_ms[-1] - timestamps_ms[0]) if len(timestamps_ms) > 1 else 0,
-            "channels": list(ALL_CHANNELS),
+            "channels": list(channels),
             "raw_jsonl_file": raw_path.name if raw_jsonl_lines else None,
             "created_utc": datetime.now(timezone.utc).isoformat(),
         }
@@ -504,12 +523,12 @@ def generate_simulated_sessions(
             for t_idx in range(1, n_trials + 1):
                 trial_id = f"{session_id}_{label}_{t_idx:03d}"
                 raw_lines: list[str] | None = None
-                if protocol_mode == "firmware_v1_raw":
-                    raw_lines = list(sim.stream_trial(label, duration_ms=duration_ms, protocol_mode="firmware_v1_raw"))
+                if protocol_mode in ("firmware_v1_raw", "flex_only"):
+                    raw_lines = list(sim.stream_trial(label, duration_ms=duration_ms, protocol_mode=protocol_mode))
                     ts_list: list[int] = []
                     val_list: list[np.ndarray] = []
                     for ln in raw_lines:
-                        pkt, err = parse_sensor_line(ln, protocol_mode="firmware_v1_raw")
+                        pkt, err = parse_sensor_line(ln, protocol_mode=protocol_mode)
                         if err is None and pkt is not None:
                             ts_list.append(pkt.timestamp_ms)
                             arr = np.asarray(pkt.values, dtype=np.float64)
@@ -578,7 +597,7 @@ def generate_sample_mock_events(n_events: int = 5, *, seed: int = 42) -> list[st
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="SignBridge Virtual ESP32 Simulator (SIM_ only)")
     parser.add_argument("--label", default="SIM_WORD_01", help="SIM_ label or IDLE/OTHER")
-    parser.add_argument("--protocol", choices=["firmware_v1_raw", "firmware_0_1", "raw_adc"], default="firmware_0_1")
+    parser.add_argument("--protocol", choices=["firmware_v1_raw", "firmware_0_1", "raw_adc", "flex_only"], default="firmware_0_1")
     parser.add_argument("--duration-ms", type=int, default=2000)
     parser.add_argument("--hz", type=float, default=50.0)
     parser.add_argument("--drop-prob", type=float, default=0.0)

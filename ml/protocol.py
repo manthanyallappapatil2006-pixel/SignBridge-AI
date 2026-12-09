@@ -27,6 +27,10 @@ GYRO_CHANNELS: tuple[str, ...] = ("gyro_x", "gyro_y", "gyro_z")
 ALL_CHANNELS: tuple[str, ...] = (*FLEX_CHANNELS, *ACCEL_CHANNELS, *GYRO_CHANNELS)
 N_CHANNELS: int = len(ALL_CHANNELS)
 
+
+def input_channels(protocol_mode: str | None) -> tuple[str, ...]:
+    return FLEX_CHANNELS if protocol_mode == "flex_only" else ALL_CHANNELS
+
 TARGET_SAMPLE_RATE_HZ: int = 50
 BAUD_RATE: int = 115200
 BAUD_MAX_BYTES_PER_SEC: float = BAUD_RATE / 10.0  # 8N1 = 10 bits/byte
