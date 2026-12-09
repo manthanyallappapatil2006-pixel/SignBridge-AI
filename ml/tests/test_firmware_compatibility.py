@@ -469,4 +469,6 @@ def test_studio_raw_first_protocol_calibration_recording_and_health(tmp_path: Pa
             root.destroy()
 
     monkeypatch.setattr(tk.Tk, "mainloop", drive)
-    run_tkinter_dashboard(data_root=tmp_path, models_root=tmp_path / "models")
+    run_tkinter_dashboard(data_root=tmp_path, models_root=tmp_path / "models", adc_attenuation="ADC_11db")
+    calibration = next(tmp_path.rglob("P01_S1_train.json"))
+    assert json.loads(calibration.read_text("utf-8"))["adc_attenuation"] == "ADC_11db"

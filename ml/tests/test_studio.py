@@ -456,3 +456,12 @@ def test_async_training_completion_does_not_clobber_active_recording_status(tmp_
     monkeypatch.setattr(tk.Tk, "mainloop", drive)
     monkeypatch.setattr(messagebox, "askokcancel", lambda *a: True)
     run_tkinter_dashboard(data_root=tmp_path, models_root=tmp_path / "models")
+
+def test_gui_receives_configured_adc_attenuation(monkeypatch):
+    from unittest.mock import Mock
+    from ml import collect_data
+
+    dashboard = Mock()
+    monkeypatch.setattr(collect_data, "run_tkinter_dashboard", dashboard)
+    assert collect_data.main(["--gui", "--adc-attenuation", "ADC_11db"]) == 0
+    assert dashboard.call_args.kwargs["adc_attenuation"] == "ADC_11db"

@@ -525,6 +525,7 @@ def run_tkinter_dashboard(
     data_root: Path = REPO_ROOT / "data",
     models_root: Path = REPO_ROOT / "models",
     default_port: str = "COM5",
+    adc_attenuation: str = "unverified",
 ) -> None:
     """Lightweight offline Tkinter Studio sharing CollectorEngine (zero web/DB dependencies)."""
     import gc
@@ -1079,6 +1080,7 @@ def run_tkinter_dashboard(
                         session_id=session_var.get(),
                         protocol_mode=protocol_var.get(),
                         glove_id=glove_var.get(),
+                        adc_attenuation=adc_attenuation,
                     )
                     calibration_var.set(f"Calibrated: {path.name}")
                     status_var.set("Calibration complete. Ready to record.")
@@ -1117,6 +1119,7 @@ def run_tkinter_dashboard(
                     split=split,
                     protocol_mode=proto,
                     glove_id=glove_id,
+                    adc_attenuation=adc_attenuation,
                 )
                 q = staged["quality"]
                 reasons = q.get("reasons", [])
@@ -1387,7 +1390,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.gui:
-        run_tkinter_dashboard(data_root=args.data_root, default_port=args.port)
+        run_tkinter_dashboard(data_root=args.data_root, default_port=args.port,
+                             adc_attenuation=args.adc_attenuation)
         return 0
 
     if (args.mode == "simulated") != (args.source == "sim"):

@@ -1,54 +1,83 @@
-# SignBridge AI — Shared Protocol
+# SignBridge AI shared protocol
 
-This document defines the initial interfaces shared by hardware, firmware, ML, backend, and mobile-app work. If an implementation needs to change an interface, discuss it with the affected members and update this file before merging.
+Integration draft for review by Members 1-4.
 
-## 1. Project scope
+## 1. End-to-End Primary Data Flow
 
-SignBridge AI is a limited-vocabulary Indian Sign Language (ISL) gesture-to-text-and-speech prototype. It is not an unrestricted ISL translator. Use genuine ISL references and recordings for the final vocabulary and evaluation. Do not present mock or simulated results as real sensor tests or model accuracy.
-
-## 2. Sensor stream (initial shared contract)
-
-- Sampling target: approximately 50 Hz.
-- Window: 100 samples (approximately 2 seconds).
-- Channels: five flex sensors, three accelerometer axes, and three gyroscope axes (11 channels total).
-- Flex order: thumb, index, middle, ring, little finger.
-- Normalized flex values: 0.0–1.0 after calibration.
-- Accelerometer units: m/s².
-- Gyroscope units: rad/s.
-- USB serial: 115200 baud; one JSON object per line.
-
-The firmware/ML members must agree on the exact JSON field names, timestamp representation, calibration ownership, and packet validation before live integration. Record the final field-level schema here before connecting real hardware.
-
-## 3. Prediction event (backend to mobile app)
-
-Initial example:
-
-```json
-{
-  "event_id": 101,
-  "gesture": "WATER",
-  "confidence": 0.94,
-  "text": "Water",
-  "language": "en-IN"
-}
+```text
+ISL Gesture -> 5 Flex + MPU6050 -> ESP32 (50 Hz, 115200 baud)
+  -> Raw-First JSONL v1.0 over USB Serial
+  -> Laptop ML (ml/firmware_adapter.py -> Calibration -> Features -> Random Forest)
+  -> PredictionEvent JSONL
+  -> Member 4 FastAPI WebSocket Server (local phone hotspot Wi-Fi)
+  -> Member 4 Expo Mobile App (dedup + en-IN native TTS) -> Phone Speaker
 ```
 
-- `event_id` uniquely identifies an accepted event and is used to prevent duplicate speech.
-- `gesture` is the stable label from the agreed label map.
-- `confidence` is a numeric confidence value from 0.0 to 1.0.
-- `text` is the user-facing text for the accepted gesture.
-- `language` is a supported speech locale, such as `en-IN` or `hi-IN`.
-- Rejected/idle predictions must not trigger speech.
-- The backend must apply the agreed confidence/stability checks before emitting an accepted event.
+---
 
-The final WebSocket message envelope, connection path, and error messages must be agreed between backend and mobile-app before integration.
+## 2. Sensor Transport Contract (ESP32 -> Laptop ML)
 
-## 4. Primary data flow
+- **Transport:** USB Serial (`115200` baud, `8N1`, UTF-8, `\n` line terminator, max `2048` bytes/line).
+- **Sampling Rate:** `50 Hz` (`20 ms` interval; initial hardware acceptance range `40–60 Hz`).
+- **Channel Order:**
+  - `flex_adc[0..4]`: `[thumb, index, middle, ring, little]` — 12-bit unsigned integer ADC counts (`0..4095`).
+  - `mpu6050_raw[0..5]`: `[ax, ay, az, gx, gy, gz]` — signed 16-bit integer raw counts (`-32768..32767`).
+- **Fixed MPU6050 Ranges:**
+  - Accelerometer: `±2g` (`16384 LSB/g`) -> ML converts once: `accel_m_s2 = raw_accel / 16384.0 * 9.80665`
+  - Gyroscope: `±250 dps` (`131 LSB/(deg/s)`) -> ML converts once: `gyro_rad_s = raw_gyro / 131.0 * (pi / 180.0)`
+- **JSONL Schema (`protocol_version: "1.0"`):**
+  ```json
+  {"protocol_version":"1.0","timestamp_ms":1200,"sequence":0,"flex_adc":[1200,1350,1400,1500,1600],"mpu6050_raw":[120,-50,16300,10,-20,5]}
+  ```
+- **Provenance** Both firmware simulators attach "data_source":"simulated" to each sensor frame. Physical firmware may omit this field. Genuine ingestion rejects simulated frames. Device counters can restart or wrap.
+- **Firmware Status Messages (Non-Sensor Control Frames):**
+  ```json
+  {"status":"SignBridge firmware started"}
+  {"status":"sensors_not_ready"}
+  ```
+- **Ownership Boundary:**
+  - Firmware reads raw ADC + fixed-range raw IMU and emits monotonic `timestamp_ms` + `sequence`.
+  - ML performs validation, sequence/timestamp recovery, raw `.raw.jsonl` archival, unit conversion, single-pass per-wearer open/fist/rest calibration, resampling, feature extraction, and classification.
 
-ISL gesture → glove sensors → ESP32 → USB serial → laptop preprocessing/classifier → accepted text event over local Wi-Fi → phone app → phone speaker.
+---
 
-BLE and direct mobile inference are optional extensions only after the primary path works.
+## 3. Prediction Event Contract (Laptop ML -> FastAPI -> Expo App)
 
-## 5. Vocabulary and testing
+- **Emission Ownership:** ML owns confidence (`tau_conf`), top-2 margin (`tau_margin`), temporal stability (`stability_k`), cooldown, and `IDLE`/`OTHER` suppression. Backend/mobile must NOT re-filter accepted ML events.
+- **JSON Schema:**
+  ```json
+  {
+    "session_id": "sess_20261209T101500Z_a1b2c3",
+    "event_id": 1796811300450,
+    "gesture": "WATER",
+    "confidence": 0.94,
+    "text": "Water",
+    "language": "en-IN",
+    "timestamp_ms": 48200,
+    "data_source": "genuine_isl_glove",
+    "model_version": "v3_10words",
+    "latency_ms": {
+      "feature_ms": 0.25,
+      "model_ms": 1.40,
+      "recognition_lag_ms": 400.0
+    }
+  }
+  ```
+- **Required Semantics:**
+  - `event_id`: Strictly increasing integer across restarts; mobile app deduplicates using `event_id <= last_seen_event_id`.
+  - `data_source`: `"genuine_isl_glove"` or `"simulated"`. UI must display `[SIMULATION MODE]` whenever `data_source != "genuine_isl_glove"`.
+  - `language`: `"en-IN"` (default for Phase A–E English glosses).
 
-Begin with 5–10 verified, sensor-distinguishable ISL signs plus idle/other. Confirm the selected signs with appropriate ISL references/knowledge. Use mock events only for software integration tests and label them clearly as mock data.
+---
+
+## 4. Open Team Decisions Pending Confirmation
+
+1. **Final ESP32 ADC1 GPIO pin assignment** (`GPIO 32, 33, 34, 35, 36` configured in firmware) and **ADC attenuation** (`ADC_11db` configured; verify on hardware) — Members 1 & 2.
+2. **Flex voltage divider resistor values** after physical sensor resistance measurement — Member 1.
+3. **MPU6050 axis mounting orientation** on the glove — Members 1 & 2.
+
+## Application transport
+
+The backend runs one predictor and broadcasts each accepted event as a complete JSON text frame at ws://<laptop-address>:<port>/ws (default 8000). Clients receive live events from connection time. Reconnect does not replay missed events. A slow consumer can be disconnected. The mobile handler validates each frame and advances its event ID before display, history or speech. Distinct IDs may carry the same words.
+
+GET /health reports predictor state, selected track/version, provenance, PID, retry count, last ID/error and client count. A waiting or streaming relay returns HTTP 200. Startup, disconnected and error return 503. Waiting with an open COM port does not establish sensor readiness.

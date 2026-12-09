@@ -1,78 +1,44 @@
+import { validEvent, type GestureEvent } from './events.ts';
 
-export type GestureEvent = {
-    session_id: string;
-    event_id: number;
-    gesture: string;
-    confidence: number;
-    text: string;
-    language: string;
-    timestamp_ms: number;
-    data_source: string;
-    model_version: string;
-    latency_ms: {
-        feature_ms: number;
-        model_ms: number;
-        recognition_lag_ms: number;
+export function endpoint(address: string) {
+  if (!/^[a-z\d](?:[a-z\d.-]*[a-z\d])?(?::\d{1,5})?$/i.test(address)) return null;
+  const [host, port = '8000'] = address.split(':');
+  if (+port < 1 || +port > 65535) return null;
+  return `ws://${host}:${port}/ws`;
+}
+
+export function connectToBackend(address: string, onEvent: (event: GestureEvent) => void,
+                                 onStatus: (status: string) => void) {
+  let socket: WebSocket | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+  const url = endpoint(address);
+  const connect = () => {
+    if (closed) return;
+    if (!url) { onStatus('Enter laptop IP or hostname with optional port'); return; }
+    onStatus('Connecting...');
+    let current: WebSocket;
+    try { current = new WebSocket(url); }
+    catch { onStatus('Connection failed - retrying'); timer = setTimeout(connect, 2000); return; }
+    socket = current;
+    const live = () => !closed && socket === current;
+    current.onopen = () => { if (live()) onStatus('Connected'); };
+    current.onmessage = message => {
+      if (!live()) return;
+      try {
+        const value = JSON.parse(message.data);
+        if (validEvent(value)) { onEvent(value); return; }
+      } catch { /* malformed frame */ }
+      onStatus('Invalid message received');
     };
-    is_mock?: boolean;
-};
-
-export function connectToBackend(
-    serverIp: string,
-    onEvent: (event: GestureEvent) => void,
-    onStatus: (status: string) => void
-) {
-    let socket: WebSocket | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let manuallyClosed = false;
-
-    const connect = () => {
-        if (manuallyClosed) return;
-
-        onStatus('Connecting...');
-
-        socket = new WebSocket(`ws://${serverIp}:8000/ws`);
-
-        socket.onopen = () => {
-            console.log('SignBridge: WebSocket connected');
-            onStatus('Connected');
-        };
-
-        socket.onmessage = (message) => {
-            try {
-                const event: GestureEvent = JSON.parse(message.data);
-                onEvent(event);
-            } catch {
-                onStatus('Invalid message received');
-            }
-        };
-
-        socket.onerror = () => {
-            console.log('SignBridge: WebSocket connection error');
-            onStatus('Connection error');
-        };
-
-        socket.onclose = (event) => {
-            console.log('SignBridge: WebSocket closed', event.code, event.reason);
-
-            if (!manuallyClosed) {
-                onStatus('Disconnected - retrying...');
-                reconnectTimer = setTimeout(connect, 2000);
-            }
-        };
+    current.onerror = () => { if (live()) current.close(); };
+    current.onclose = () => {
+      if (!live()) return;
+      socket = null;
+      onStatus('Disconnected - retrying...');
+      timer = setTimeout(connect, 2000);
     };
-
-    connect();
-
-    return {
-        close: () => {
-            manuallyClosed = true;
-
-            if (reconnectTimer) {
-                clearTimeout(reconnectTimer);
-            }
-
-            socket?.close();
-        },
-    };
+  };
+  connect();
+  return { close() { closed = true; clearTimeout(timer); socket?.close(); } };
 }

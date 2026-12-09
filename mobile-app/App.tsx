@@ -3,16 +3,18 @@ import { useEffect, useRef, useState } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import * as Speech from 'expo-speech';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { StyleSheet, Text, View, Pressable, TextInput } from 'react-native';
+import { StyleSheet, Text, View, Pressable, TextInput, ScrollView } from 'react-native';
 import {
   connectToBackend,
-  GestureEvent,
+  endpoint,
 } from './src/websocket';
+
+import { createHandler, addHistory, type GestureEvent } from './src/events';
 
 export default function App() {
   const [status, setStatus] = useState('Waiting for connection');
-  const [serverIp, setServerIp] = useState('10.255.191.170');
-  const [serverIpInput, setServerIpInput] = useState('10.255.191.170');
+  const [serverIp, setServerIp] = useState('');
+  const [serverIpInput, setServerIpInput] = useState('');
   const [ipLoaded, setIpLoaded] = useState(false);
   useEffect(() => {
     const loadServerIp = async () => {
@@ -34,33 +36,30 @@ export default function App() {
   }, []);
   const [gesture, setGesture] = useState<GestureEvent | null>(null);
   const [history, setHistory] = useState<GestureEvent[]>([]);
-  const lastEventId = useRef<number | null>(null);
-  const lastSpokenText = useRef<string | null>(null);
+  const [source, setSource] = useState<GestureEvent['data_source'] | null>(null);
+  const [speechNotice, setSpeechNotice] = useState('');
+  const handlerRef = useRef<ReturnType<typeof createHandler> | null>(null);
   const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const speakAgain = () => {
-    if (gesture) {
-      Speech.speak(gesture.text, {
-        language: gesture.language,
-        rate: 0.9,
-      });
-    }
-  };
-
-  const stopSpeaking = () => {
-    Speech.stop();
-  };
+  const speakAgain = () => { if (gesture) handlerRef.current?.speak(gesture); };
+  const stopSpeaking = () => { void handlerRef.current?.stop(); };
   const saveServerIp = async (ip: string) => {
     const cleanIp = ip.trim();
 
-    if (!cleanIp) {
-      setStatus('Please enter a server IP');
+    if (!endpoint(cleanIp)) {
+      setStatus('Enter a hostname or IP with optional port');
       return;
     }
 
     try {
       await AsyncStorage.setItem('signbridge_server_ip', cleanIp);
       setServerIpInput(cleanIp);
-      setServerIp(cleanIp);
+      if (cleanIp !== serverIp) {
+        setGesture(null);
+        setSource(null);
+        setHistory([]);
+        setSpeechNotice('');
+        setServerIp(cleanIp);
+      }
       console.log('Server IP saved:', cleanIp);
     } catch (error) {
       console.log('Could not save server IP:', error);
@@ -73,59 +72,24 @@ export default function App() {
 
   useEffect(() => {
     if (!ipLoaded) return;
+    const handler = createHandler(Speech, setSpeechNotice);
+    handlerRef.current = handler;
     const socket = connectToBackend(
       serverIp,
-      (event) => {
-        setGesture(event);
-        if (idleTimer.current) {
-          clearTimeout(idleTimer.current);
-        }
-
-        idleTimer.current = setTimeout(() => {
-          setGesture(null);
-        }, 5000);
-        setHistory((previousHistory) => {
-          if (previousHistory.some((item) => item.event_id === event.event_id)) {
-            return previousHistory;
-          }
-
-          if (previousHistory[0]?.text === event.text) {
-            return previousHistory;
-          }
-
-          return [event, ...previousHistory];
-        });
-        if (lastEventId.current !== null && event.event_id <= lastEventId.current) {
-          return;
-        }
-
-        lastEventId.current = event.event_id;
-        if (
-          event.gesture === 'IDLE' ||
-          event.gesture === 'OTHER' ||
-          !event.text
-        ) {
-          return;
-        }
-        if (lastSpokenText.current === event.text) {
-          return;
-        }
-
-        lastSpokenText.current = event.text;
-
-        Speech.stop();
-
-        Speech.speak(event.text, {
-          language: event.language || 'en-IN',
-          rate: 0.95,
-        });
-      },
+      event => handler.accept(event, accepted => {
+        setGesture(accepted);
+        setSource(accepted.data_source);
+        setHistory(previous => addHistory(previous, accepted));
+        if (idleTimer.current) clearTimeout(idleTimer.current);
+        idleTimer.current = setTimeout(() => setGesture(null), 5000);
+      }),
       (connectionStatus) => setStatus(connectionStatus)
     );
 
     return () => {
       socket.close();
-      Speech.stop();
+      handlerRef.current = null;
+      void handler.stop();
 
       if (idleTimer.current) {
         clearTimeout(idleTimer.current);
@@ -135,7 +99,7 @@ export default function App() {
 
 
   return (
-    <View style={styles.container}>
+    <ScrollView contentContainerStyle={styles.container}>
       <StatusBar style="light" />
 
       <Text style={styles.logo}>SignBridge AI</Text>
@@ -150,9 +114,9 @@ export default function App() {
           style={styles.description}
           value={serverIpInput}
           onChangeText={setServerIpInput}
-          placeholder="Enter laptop IP address"
+          placeholder="Laptop IP or hostname[:port]"
           placeholderTextColor="#999"
-          keyboardType="numeric"
+          autoCorrect={false}
           autoCapitalize="none"
         />
 
@@ -166,11 +130,12 @@ export default function App() {
 
       <View style={styles.card}>
         <Text style={styles.status}>● {status}</Text>
-        {gesture && gesture.data_source !== 'genuine_isl_glove' && (
+        {source === 'simulated' && (
           <Text style={{ color: '#FF9800', fontWeight: 'bold', marginBottom: 10 }}>
             SIMULATION MODE — NOT GENUINE ISL
           </Text>
         )}
+        {speechNotice ? <Text style={styles.status}>{speechNotice}</Text> : null}
         <Text style={styles.heading}>Recognized Sign</Text>
 
         <Text style={styles.gesture}>
@@ -211,13 +176,13 @@ export default function App() {
       <Text style={styles.footer}>
         Making communication easier for everyone.
       </Text>
-    </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
-    flex: 1,
+    flexGrow: 1,
     backgroundColor: '#101827',
     alignItems: 'center',
     justifyContent: 'center',
