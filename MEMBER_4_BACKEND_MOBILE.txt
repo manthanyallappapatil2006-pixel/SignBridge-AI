@@ -1,0 +1,194 @@
+# SignBridge AI — Member 4 Implementation Status & Hardware Integration Handover
+
+**Role:** Member 04 — Backend, Mobile App & Text-to-Speech
+**Current Branch:** `feature/application-final`
+**Repository:** `manthanyallappapatil2006-pixel/SignBridge-AI`
+**Hardware Integration Date:** 9 December 2026
+
+---
+
+## 1. Project Overview
+
+SignBridge AI is a limited-vocabulary Indian Sign Language (ISL) sensor-glove gesture-to-text-and-speech prototype.
+
+Member 04 is responsible for integrating the ML prediction stream with the FastAPI backend, mobile application and text-to-speech functionality.
+
+The simulated software integration has been completed and tested. Genuine hardware integration remains pending.
+
+## 2. Implementation Status
+
+### Backend
+
+- FastAPI backend implemented in `backend/server.py`.
+- ML predictions consumed through a managed subprocess.
+- Simulated ML prediction events are read from JSONL stdout.
+- WebSocket connections receive prediction events.
+- Multiple mobile clients are supported through event broadcasting.
+- Prediction event fields are validated and forwarded.
+- `/health` endpoint reports backend and ML stream status.
+- Backend compilation check passed.
+
+### Mobile Application
+
+- Expo React Native application implemented.
+- Server IP configuration is saved using AsyncStorage.
+- WebSocket connection and automatic reconnection implemented.
+- Gesture events displayed in the application.
+- Event history and duplicate-event handling implemented.
+- Simulation-mode indication implemented.
+- Speak Again, Stop Speaking and Clear History controls implemented.
+
+### Text-to-Speech
+
+- `expo-speech` integrated.
+- Recognized text is spoken by the mobile application.
+- Duplicate speech prevention implemented.
+- Language is taken from the prediction event, with `en-IN` as the fallback.
+- Speech functionality tested on the connected phone.
+- Offline voice-pack availability has not yet been independently verified.
+
+## 3. ML Integration Contract
+
+The backend consumes prediction events from `ml.predict` as JSONL.
+
+Expected event fields:
+
+```json
+{
+  "session_id": "example_session",
+  "event_id": 123456789,
+  "gesture": "SIM_WORD_01",
+  "confidence": 1.0,
+  "text": "[SIM] SIM_WORD_01",
+  "language": "en-IN",
+  "timestamp_ms": 13910,
+  "data_source": "simulated",
+  "model_version": "member4_raw_demo",
+  "latency_ms": {
+    "feature_ms": 0.109,
+    "model_ms": 0.421,
+    "recognition_lag_ms": 418.53
+  }
+}
+```
+
+Important rules:
+
+- Preserve `event_id`, `session_id`, `data_source`, `model_version`, `language`, `text` and latency information.
+- `data_source` distinguishes `simulated` from `genuine_isl_glove`.
+- ML handles confidence, margin, stability and cooldown filtering.
+- Do not add unnecessary secondary confidence filtering in FastAPI.
+- `IDLE` and `OTHER` are background classes, not user-facing recognized gestures.
+
+## 4. Simulated Model
+
+Current demo model:
+
+`models/simulated/member4_raw_demo/`
+
+Required files:
+
+- `bundle.joblib`
+- `bundle.meta.json`
+
+Both files are present locally.
+
+Model details:
+
+- Track: `simulated`
+- Protocol: `firmware_v1_raw`
+- Vocabulary: `IDLE`, `OTHER`, `SIM_WORD_01`, `SIM_WORD_02`, `SIM_WORD_03`
+- Window duration: 1500 ms
+- Target sampling rate: 50 Hz
+
+The model has passed software-level simulated validation. This does not establish genuine ISL recognition accuracy.
+
+## 5. Testing Completed
+
+| Test | Result |
+|---|---|
+| ML simulated prediction | Passed |
+| Model registry loading | Passed |
+| Raw firmware packet parsing | Passed |
+| FastAPI startup and health endpoint | Passed |
+| Backend WebSocket integration | Passed |
+| WebSocket event reception | Passed |
+| Mobile app connection | Passed |
+| Automatic reconnection | Passed |
+| Mobile speech output | Passed |
+| Duplicate speech prevention | Passed |
+| TypeScript check (`npx tsc --noEmit`) | Passed |
+| Expo Doctor | 20/20 checks passed |
+| Project backup | Created and verified |
+
+All ML and sensor-stream validation completed so far is software/simulation testing.
+
+## 6. Hardware Integration — Pending
+
+The following tasks require the physical glove and firmware from the hardware and firmware team.
+
+1. Connect the ESP32 sensor glove to the backend.
+2. Confirm serial communication and the correct COM port.
+3. Verify the firmware JSONL packet format.
+4. Confirm the five flex sensor and six MPU6050 channels.
+5. Test genuine sensor data using the genuine ML track.
+6. Verify calibration requirements.
+7. Confirm genuine prediction events reach the mobile application.
+8. Test the complete gesture-to-text-to-speech pipeline with actual hardware.
+9. Verify offline `en-IN` speech if offline operation is required.
+
+### Firmware packet format
+
+Expected raw-first protocol: `firmware_v1_raw`.
+
+Required fields:
+
+- `protocol_version`
+- `timestamp_ms`
+- `sequence`
+- `flex_adc` — five ADC values
+- `mpu6050_raw` — six raw IMU values
+
+Expected sampling rate: 50 Hz.
+
+Do not claim genuine hardware validation until the physical sensor stream has been tested successfully.
+
+## 7. Useful Commands
+
+Start the backend from the repository root:
+
+```powershell
+python -m uvicorn backend.server:app --host 0.0.0.0 --port 8000
+```
+
+Check backend health:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/health | ConvertTo-Json -Depth 5
+```
+
+Run the simulated ML predictor:
+
+```powershell
+python -m ml.predict --track simulated --model-version member4_raw_demo --source sim --protocol firmware_v1_raw --duration-s 5
+```
+
+Check the mobile TypeScript project from `mobile-app`:
+
+```powershell
+npx tsc --noEmit
+```
+
+Check Expo dependencies:
+
+```powershell
+npx expo-doctor
+```
+
+## 8. Final Status
+
+**Member 04 software integration milestone: Completed and tested with simulated data.**
+
+**Remaining milestone: Genuine hardware integration and end-to-end validation.**
+
+The project must continue to distinguish simulated predictions from genuine glove predictions during demonstrations.

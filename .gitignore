@@ -21,3 +21,14 @@ data/calibration/
 data/raw/
 data/processed/
 *.tmp
+
+# Backend local backups
+backend/server.py.backup
+node_modules/
+wheelhouse/
+.pio/
+*.bin
+*.apk
+*.jks
+*.keystore
+.offline/
